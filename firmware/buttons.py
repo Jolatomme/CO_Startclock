@@ -11,7 +11,9 @@ and the next valid frame restores the official time plus the accumulated
 offset.
 
 The shield wires each button between its GPIO and ground, so the pins
-are pulled up and a press reads low.
+are pulled up and a press reads low. A short press steps once; holding a
+button auto-repeats the step after HOLD_POLLS polls (500 ms), then once
+every REPEAT_POLLS polls (250 ms).
 """
 
 import asyncio
@@ -20,6 +22,8 @@ from dcf77_sync import shift_minutes
 
 POLL_MS = 50          # poll period; also the debounce granularity
 STABLE_RELEASED = 2   # polls a button must read high before a new press
+HOLD_POLLS = 10       # polls held before auto-repeat starts (500 ms)
+REPEAT_POLLS = 5      # one step every N polls while held (250 ms)
 
 STEPS = {"Hplus": 60, "Hminus": -60, "Mplus": 1, "Mminus": -1}
 
@@ -31,6 +35,7 @@ class Buttons:
         self.names = tuple(pins)
         self.pins = [pins[name] for name in self.names]
         self.stable = [STABLE_RELEASED] * len(self.pins)
+        self.held = [0] * len(self.pins)
 
     def _press(self, i):
         name = self.names[i]
@@ -46,14 +51,23 @@ class Buttons:
 
     async def run(self):
         # Debounce by polling: a press registers only after the button has
-        # read high for STABLE_RELEASED consecutive polls; each press steps
-        # the time once (no auto-repeat on hold).
+        # read high for STABLE_RELEASED consecutive polls. A held button
+        # auto-repeats: first extra step after HOLD_POLLS polls, then one
+        # step every REPEAT_POLLS polls.
         while True:
             for i in range(len(self.pins)):
                 if self.pins[i].value() == 0:
                     if self.stable[i] >= STABLE_RELEASED:
-                        self._press(i)
+                        self._press(i)           # start of a press cycle
+                        self.held[i] = 0
+                    else:
+                        self.held[i] += 1        # button still held
+                        if self.held[i] >= HOLD_POLLS:
+                            if (self.held[i] - HOLD_POLLS) % REPEAT_POLLS == 0:
+                                self._press(i)    # auto-repeat step
                     self.stable[i] = 0
-                elif self.stable[i] < STABLE_RELEASED:
-                    self.stable[i] += 1
+                else:
+                    if self.stable[i] < STABLE_RELEASED:
+                        self.stable[i] += 1
+                    self.held[i] = 0
             await asyncio.sleep_ms(POLL_MS)

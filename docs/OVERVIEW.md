@@ -284,8 +284,9 @@ Proposed modules:
    resynchronization. Without reception the buttons simply set the
    clock, and the next valid frame restores the official time plus the
    accumulated offset. The buttons are wired active low (pulled-up
-   inputs) and debounced by polling at 20 Hz; each press steps once, no
-   auto-repeat on hold.
+   inputs) and debounced by polling at 20 Hz; a short press steps once,
+   and holding a button auto-repeats the step — after 0.5 s, then every
+   0.25 s.
 
 Typical use of the dsiggi module:
 

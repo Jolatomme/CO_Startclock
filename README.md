@@ -25,7 +25,7 @@ More theoretical details on the project
   shift the displayed time by one hour or minute — kept as an offset from
   the official time while DCF77 is received, so runners can be called at
   the gate a few minutes before their official start — and RST-sec
-  zeroes the seconds
+  zeroes the seconds; holding a button repeats its step
 - Time display HH:MM:SS on two cascaded 4-in-1 MAX7219 modules (eight 8x8
   matrices forming a 64x8 row), as expected from a start clock
 - Automatic summer/winter changeover, taken from the CEST flag of the frame

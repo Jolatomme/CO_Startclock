@@ -18,7 +18,8 @@ buttons = Buttons(rtc, sync, {
 
 async def monitor():
     # expected: H+ / H- step the hour, M+ / M- step the minute,
-    # RST-sec zeroes the seconds, offset follows the presses
+    # RST-sec zeroes the seconds, offset follows the presses;
+    # holding a button repeats its step (after 0.5 s, then every 0.25 s)
     prev = None
     while True:
         now = rtc.datetime()[4:7]

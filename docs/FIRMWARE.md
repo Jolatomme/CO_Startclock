@@ -251,7 +251,9 @@ and the next valid frame restores the official time plus the accumulated
 offset.
 
 The shield wires each button between its GPIO and ground, so the pins
-are pulled up and a press reads low.
+are pulled up and a press reads low. A short press steps once; holding a
+button auto-repeats the step after HOLD_POLLS polls (500 ms), then once
+every REPEAT_POLLS polls (250 ms).
 """
 
 import asyncio
@@ -260,6 +262,8 @@ from dcf77_sync import shift_minutes
 
 POLL_MS = 50          # poll period; also the debounce granularity
 STABLE_RELEASED = 2   # polls a button must read high before a new press
+HOLD_POLLS = 10       # polls held before auto-repeat starts (500 ms)
+REPEAT_POLLS = 5      # one step every N polls while held (250 ms)
 
 STEPS = {"Hplus": 60, "Hminus": -60, "Mplus": 1, "Mminus": -1}
 
@@ -271,6 +275,7 @@ class Buttons:
         self.names = tuple(pins)
         self.pins = [pins[name] for name in self.names]
         self.stable = [STABLE_RELEASED] * len(self.pins)
+        self.held = [0] * len(self.pins)
 
     def _press(self, i):
         name = self.names[i]
@@ -286,16 +291,25 @@ class Buttons:
 
     async def run(self):
         # Debounce by polling: a press registers only after the button has
-        # read high for STABLE_RELEASED consecutive polls; each press steps
-        # the time once (no auto-repeat on hold).
+        # read high for STABLE_RELEASED consecutive polls. A held button
+        # auto-repeats: first extra step after HOLD_POLLS polls, then one
+        # step every REPEAT_POLLS polls.
         while True:
             for i in range(len(self.pins)):
                 if self.pins[i].value() == 0:
                     if self.stable[i] >= STABLE_RELEASED:
-                        self._press(i)
+                        self._press(i)           # start of a press cycle
+                        self.held[i] = 0
+                    else:
+                        self.held[i] += 1        # button still held
+                        if self.held[i] >= HOLD_POLLS:
+                            if (self.held[i] - HOLD_POLLS) % REPEAT_POLLS == 0:
+                                self._press(i)    # auto-repeat step
                     self.stable[i] = 0
-                elif self.stable[i] < STABLE_RELEASED:
-                    self.stable[i] += 1
+                else:
+                    if self.stable[i] < STABLE_RELEASED:
+                        self.stable[i] += 1
+                    self.held[i] = 0
             await asyncio.sleep_ms(POLL_MS)
 ```
 
@@ -468,7 +482,8 @@ buttons = Buttons(rtc, sync, {
 
 async def monitor():
     # expected: H+ / H- step the hour, M+ / M- step the minute,
-    # RST-sec zeroes the seconds, offset follows the presses
+    # RST-sec zeroes the seconds, offset follows the presses;
+    # holding a button repeats its step (after 0.5 s, then every 0.25 s)
     prev = None
     while True:
         now = rtc.datetime()[4:7]
@@ -489,11 +504,14 @@ asyncio.run(main())
 ```bash
 git clone --recurse-submodules https://github.com/micropython/micropython.git
 cd micropython
-make -C mpy-cross
+make -C mpy-cross CFLAGS_EXTRA="-Wno-error=unterminated-string-initialization"
 cd ports/stm32
 make BOARD=NUCLEO_L152RE \
+     CFLAGS_EXTRA="-Wno-error=unterminated-string-initialization" \
      FROZEN_MANIFEST=/absolute/path/to/CO_Startclock/firmware/manifest.py
 ```
+
+(`CFLAGS_EXTRA` is only needed with GCC 14 and newer, see section 9 bis.)
 
 Output: `build-NUCLEO_L152RE/firmware.hex` (or `firmware.bin`).
 
@@ -508,28 +526,57 @@ cp -r ports/stm32/boards/NUCLEO_L152RE ports/stm32/boards/NUCLEO_L152RE_CLOCK
 ```
 
 Rename in `mpconfigboard.mk` and `mpconfigboard.h` if needed, then build with
-`make BOARD=NUCLEO_L152RE_CLOCK`. Append at the end of `mpconfigboard.h`:
+`make BOARD=NUCLEO_L152RE_CLOCK`. Append at the end of `mpconfigboard.h`
+(option names as of MicroPython 1.22; older trees use the `U`-prefixed
+names `USSL`, `URE`, `UJSON`, `UHASHLIB`, `UCRYPTOLIB`, `UZLIB`,
+`USELECT`, `UASYNCIO`):
 
 ```c
 // Modules removed for the DCF77 clock
 #define MICROPY_PY_BTREE        (0)   // embedded database
-#define MICROPY_PY_USSL         (0)   // TLS, no network on this board
+#define MICROPY_PY_SSL          (0)   // TLS, no network on this board
 #define MICROPY_SSL_MBEDTLS     (0)
-#define MICROPY_PY_URE          (0)   // regular expressions
-#define MICROPY_PY_UJSON        (0)
-#define MICROPY_PY_UHASHLIB     (0)
-#define MICROPY_PY_UCRYPTOLIB   (0)
-#define MICROPY_PY_UZLIB        (0)
-#define MICROPY_PY_USELECT      (0)
+#define MICROPY_PY_RE           (0)   // regular expressions
+#define MICROPY_PY_JSON         (0)
+#define MICROPY_PY_HASHLIB      (0)
+#define MICROPY_PY_CRYPTOLIB    (0)
+#define MICROPY_PY_ZLIB         (0)
+#define MICROPY_PY_SELECT       (0)
 // Hardware peripherals unused by this project
 #define MICROPY_HW_ENABLE_SERVO (0)
 #define MICROPY_HW_ENABLE_DAC   (0)
 ```
 
-Never disable: `MICROPY_PY_FRAMEBUF` (max7219 driver), `MICROPY_PY_UASYNCIO`,
-`MICROPY_PY_UTIMEQ` (used by asyncio), `MICROPY_PY_MACHINE`, nor the
-filesystem. Threads are already disabled by default on this board (no
-`MICROPY_PY_THREAD` in `mpconfigboard.mk`).
+Never disable: `MICROPY_PY_FRAMEBUF` (max7219 driver), `MICROPY_PY_ASYNCIO`
+(which also provides the `utimeq` heap used by asyncio since 1.22),
+`MICROPY_PY_MACHINE`, nor the filesystem. Threads are already disabled by
+default on this board (no `MICROPY_PY_THREAD` in `mpconfigboard.mk`).
+
+Note for recent host compilers: GCC 14 and later flag the intentional
+unterminated string initializers of the 1.22 sources; the build then fails
+with `-Werror=unterminated-string-initialization`. Add
+`CFLAGS_EXTRA="-Wno-error=unterminated-string-initialization"` to both
+the `mpy-cross` and the `make BOARD=...` invocations.
+
+Measured on the CO_Startclock application with MicroPython 1.22.2 (the
+trim frees flash, not RAM — the RAM gain comes from freezing the modules
+and from the absence of allocations in the ISRs):
+
+| Firmware | `firmware.bin` (512 KB flash) | Statics `.data`+`.bss` (80 KB SRAM) |
+|---|---|---|
+| Standard NUCLEO_L152RE, default board manifest | 299,956 B (58 %) | 2,764 B |
+| + CO_Startclock application frozen (8,218 B bytecode, `mpy-cross -O2`) | ≈ 308 KB (60 %) | unchanged |
+| Trimmed NUCLEO_L152RE_CLOCK | saves several tens of KB of flash | unchanged |
+
+The RAM is split by the linker script (`stm32l152xe.ld`): statics
+2.8 KB + Python heap 60.8 KB (`_ebss` to `_sstack`) + main stack 16 KB
++ filesystem cache 0.5 KB = the 80 KB of the STM32L152RE. The
+application's runtime footprint — FONT tuples, the 64-byte display
+buffer, the four asyncio tasks, the button and synchronizer objects —
+is a few kilobytes, so `gc.mem_free()` stays in the 55 KB range while
+the clock runs; confirm it during commissioning (step 1). Conclusion:
+the application fits with about 200 KB of flash and a heap several
+times larger than needed; the trimmed variant is an optional refinement.
 
 Nature of the gain, to keep in mind: these cuts free mostly flash (several
 tens of kilobytes out of a comfortable 512 KB) and little RAM; the RAM gain
@@ -591,7 +638,8 @@ Pin conflicts found in the official configuration, to be respected:
 3. Battery measurement, on builds fitted with the divider:
    `test_battery.py`, compare with a voltmeter, adjust `GAIN` if needed.
 4. Button check: `test_buttons.py` — each H+ / H- press steps the hour,
-   each M+ / M- press steps the minute, RST-sec zeroes the seconds.
+   each M+ / M- press steps the minute, RST-sec zeroes the seconds;
+   holding a button repeats its step (after 0.5 s, then every 0.25 s).
 5. DCF77 receiver fed through its RC filter, away from the LEDs:
    `test_dcf77.py` until valid frames are obtained over several minutes;
    then check that button presses while receiving are kept as an offset
