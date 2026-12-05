@@ -1,7 +1,11 @@
-"""DCF77 clock on a Nucleo STM32L152RE — entry point.
+"""DCF77 start clock on a Nucleo STM32L152RE — entry point.
 
-asyncio tasks: display (4 Hz), battery (1/min), DCF77 synchronization
-(woken by interrupt). Modules frozen into the firmware.
+asyncio tasks: display (4 Hz), battery supervision (1/min), DCF77
+synchronization (woken by interrupt). Modules frozen into the firmware.
+
+Pin assignment imposed by the StartClock shield PCB (extracted from the
+KiCad netlist, see docs/OVERVIEW.md): MAX7219 chain on SPI2
+(SCK PB13, MOSI PB15), CS on PA8, DCF77 receiver signal on PB5.
 """
 
 import asyncio
@@ -12,10 +16,18 @@ from display import Display
 from battery import Battery, ALERT_THRESHOLD, CUTOFF_THRESHOLD
 from dcf77_sync import Synchronizer
 
-DAY_BRIGHTNESS, NIGHT_BRIGHTNESS = 8, 2   # caps the 5 V rail current (7805)
-LOW_BATTERY_BRIGHTNESS = 4
+# Brightness caps: the 8-matrix chain doubles the LED current of the
+# original 4-module design, so the caps are halved to keep the 5 V rail
+# within the budget of the LM78M05 (see docs/OVERVIEW.md).
+DAY_BRIGHTNESS, NIGHT_BRIGHTNESS = 4, 1
+LOW_BATTERY_BRIGHTNESS = 2
 DIM_VOLTAGE = 11.3
 NIGHT_HOURS = (22, 23, 0, 1, 2, 3, 4, 5, 6)
+
+# The shield PCB has no battery divider. On builds that have one (e.g. the
+# breadboard realization, 100 k / 33 k divider on PC1), set it here:
+# BATTERY_PIN = Pin("PC1")
+BATTERY_PIN = None
 
 def brightness_level(hour, v_bat):
     maxi = NIGHT_BRIGHTNESS if hour in NIGHT_HOURS else DAY_BRIGHTNESS
@@ -29,27 +41,31 @@ async def display_task(disp, rtc, sync, state):
         if not state["display_off"]:
             disp.brightness(brightness_level(h, state["v_bat"]))
             blink = sync.signal_lost and (s % 2)
-            disp.show_time(h, mi, colon=not blink)
+            disp.show_time(h, mi, s, colon=not blink)
         await asyncio.sleep_ms(250)
 
 async def battery_task(bat, state):
+    """Battery supervision and memory hygiene, once per minute.
+
+    On builds without a battery divider (the shield PCB), bat is None and
+    only the garbage collection runs."""
     while True:
-        state["v_bat"] = bat.voltage()
-        if state["v_bat"] < ALERT_THRESHOLD:
-            state["display_off"] = True    # off until restart
-        if state["v_bat"] < CUTOFF_THRESHOLD:
-            state["cutoff"] = True         # the high-side MOSFET opens
-        gc.collect()                      # memory hygiene: once per minute
+        if bat is not None:
+            state["v_bat"] = bat.voltage()
+            if state["v_bat"] < ALERT_THRESHOLD:
+                state["display_off"] = True    # off until restart
+            if state["v_bat"] < CUTOFF_THRESHOLD:
+                state["cutoff"] = True         # the high-side MOSFET opens
+        gc.collect()                            # memory hygiene: once per minute
         await asyncio.sleep(60)
 
 def start():
-    spi = SPI(1, baudrate=1_000_000, polarity=0, phase=0,
-              sck=Pin("A5"), mosi=Pin("A7"))
-    disp = Display(spi, Pin("A4", Pin.OUT, value=1))
-    bat = Battery(Pin("C1"))   # NOT PA3: reserved by the REPL (UART2)
-    Pin("A1", Pin.OUT, value=0)           # PON: reception always active
+    spi = SPI(2, baudrate=1_000_000, polarity=0, phase=0,
+              sck=Pin("PB13"), mosi=Pin("PB15"))   # SPI2, as wired on the PCB
+    disp = Display(spi, Pin("PA8", Pin.OUT, value=1))
     rtc = RTC()
-    sync = Synchronizer(Pin("A0"))
+    sync = Synchronizer(Pin("PB5"))                # DCF_IN, as wired on the PCB
+    bat = Battery(BATTERY_PIN) if BATTERY_PIN else None
     state = {"display_off": False, "cutoff": False, "v_bat": 12.0}
 
     async def main():

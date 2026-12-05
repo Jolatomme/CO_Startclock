@@ -16,7 +16,8 @@ Working assumptions (adjustable on request):
 
 - Firmware: MicroPython, official build available for the NUCLEO_L152RE
   (micropython.org/download/NUCLEO_L152RE).
-- Display: 4 MAX7219 8x8 modules (HH:MM) or 6 modules (HH:MM:SS).
+- Display: 8 MAX7219 8x8 matrices — two cascaded 4-in-1 modules forming a
+  64x8 row — showing HH:MM:SS.
 - Battery: 12 V lead-acid (gel or AGM type), rechargeable.
 - RTC: internal RTC of the STM32L152, clocked by a 32 768 kHz LSE crystal.
 - Power supply: 7805 linear regulator (the retained choice: total radio
@@ -24,14 +25,13 @@ Working assumptions (adjustable on request):
 
 ```mermaid
 flowchart LR
-  bat["12 V battery"] --> prot["Protection, fuse, MOSFET"]
-  prot --> reg["7805 linear regulator + heatsink"]
-  prot --> div["Measurement divider"]
-  reg --> dio["4.3 V series diode"] --> mat["4 to 6 x MAX7219 8x8"]
+  bat["12 V battery"] --> reg["Linear regulator (7805 / LM78M05) + heatsink"]
+  reg -->|"direct 5 V, shield PCB"| mat["8 x MAX7219 8x8, two 4-in-1 modules"]
+  reg -->|"series diode 4.3 V, breadboard"| mat
   reg --> nuc["Nucleo STM32L152RE, MicroPython"]
+  div["Battery divider (breadboard)"] --> nuc
   dcf["DCF77 receiver"] --> nuc
   nuc --> mat
-  div --> nuc
   xtal["LSE 32768 Hz"] --> nuc
 ```
 
@@ -42,12 +42,12 @@ flowchart LR
 | DCF77 clock | DCF77 receiver module, Conrad 641138 or HKW 589 type | TTL output, PON power-down input |
 | Microcontroller | Nucleo-64 STM32L152RE | Internal RTC, low-power modes |
 | Crystal | 32 768 Hz (LSE) | Already fitted on the Nucleo (X2 footprint); nothing to solder |
-| Display | 4 to 6 MAX7219 8x8 red LED modules | 5 V, cascaded SPI bus |
-| Level adaptation | 1N4007 series diode (or 1N5819 Schottky) from the 5 V rail | Feeds the MAX7219 at ≈ 4.3 V: brings their VIH below the STM32's 3.3 V, replaces the 74AHCT125 |
-| Conversion | 7805 linear regulator in a TO-220 package | 0.33 µF input capacitor, 0.1 µF and 100 µF output capacitors; dissipation computed below |
+| Display | 8 MAX7219 8x8 red LED matrices, as two cascaded 4-in-1 modules (64x8) | 5 V, cascaded SPI bus (CLK, DIN, CS on shield terminal J1) |
+| Level adaptation | 1N4007 series diode (or 1N5819 Schottky) from the 5 V rail | Breadboard realization: feeds the MAX7219 at ≈ 4.3 V, bringing their VIH below the STM32's 3.3 V and replacing the 74AHCT125; the shield PCB feeds the chain directly at 5 V |
+| Conversion | 7805 linear regulator in a TO-220 package | 0.33 µF input capacitor, 0.1 µF and 100 µF output capacitors; dissipation computed below; the shield PCB uses an LM78M05 (0.5 A) in a D-PAK |
 | Heatsink | TO-220 heatsink, Rth ≈ 15 °C/W or better | Mandatory, see the thermal budget |
-| Battery protection | 2 A fuse, reverse-polarity P-channel MOSFET, cut-off below 10.8 V | Lead-acid deep-discharge protection |
-| Battery measurement | 100 kΩ / 33 kΩ divider + 100 nF capacitor | To an ADC input, protected by a 3.3 V zener diode |
+| Battery protection | 2 A fuse, reverse-polarity P-channel MOSFET, cut-off below 10.8 V | Lead-acid deep-discharge protection; breadboard realization, the shield PCB feeds its regulator directly from the 12 V terminal |
+| Battery measurement | 100 kΩ / 33 kΩ divider + 100 nF capacitor | To an ADC input (PC1), protected by a 3.3 V zener diode; breadboard realization only, not fitted on the shield PCB |
 | Miscellaneous | Ferrite bead, decoupling capacitors, 47 Ω + 100 µF RC filter for the DCF77 receiver | Filtering of the LED noise |
 
 ## 3. Power supply from the 12 V battery
@@ -64,20 +64,24 @@ flowchart LR
 - Deep-discharge protection: divider to the ADC, watched by the firmware;
   below 10.8 V the matrices are switched off and an alert is raised, below
   10.5 V the load is cut through a controlled high-side MOSFET.
+- Shield PCB note: the board carries no fuse, no reverse-polarity MOSFET and
+  no measurement divider — J4 wires the battery straight into the LM78M05 —
+  so the deep-discharge logic above only applies to builds fitted with the
+  divider (see the `BATTERY_PIN` option in the firmware).
 
 Dissipation budget of the 7805 (7 V drop across the regulator at a nominal
 12 V battery; up to 9 V of drop on a battery charged to 14 V):
 
 | Current delivered on the 5 V rail | Dissipated power | Consequence |
 |---|---|---|
-| 50 mA (night, intensity 2/15) | 0.35 to 0.45 W | Acceptable with a light heatsink |
-| 150 mA (day, intensity 8/15) | 1.05 to 1.35 W | 15 °C/W heatsink required |
-| 300 mA (6 matrices, high brightness) | 2.1 to 2.7 W | 10 °C/W heatsink, or a lower maximum brightness enforced by the firmware |
+| 50 mA (night, intensity 1/15) | 0.35 to 0.45 W | Acceptable with a light heatsink |
+| 150 mA (day, intensity 4/15) | 1.05 to 1.35 W | 15 °C/W heatsink required |
+| 300 mA (8 matrices, high brightness) | 2.1 to 2.7 W | 10 °C/W heatsink, or a lower maximum brightness enforced by the firmware |
 
 Design rule: keep the total 5 V rail current below 150 mA in continuous
-service, i.e. cap the MAX7219 brightness in the firmware (intensity 8/15
-maximum, 2/15 at night); the case temperature must stay below 70 °C to the
-touch.
+service, i.e. cap the MAX7219 brightness in the firmware (intensity 4/15
+maximum, 1/15 at night on the 8-matrix chain); the case temperature must
+stay below 70 °C to the touch.
 
 Consumption estimate (the 7805 is in series: battery current equals the
 5 V current):
@@ -85,8 +89,8 @@ Consumption estimate (the 7805 is in series: battery current equals the
 | Item | Typical current |
 |---|---|
 | Nucleo STM32L152, MicroPython running | 15 to 30 mA |
-| MAX7219, 4 to 6 matrices, intensity 8/15 | 100 to 250 mA |
-| MAX7219, dimmed at night (intensity 2/15) | 30 to 60 mA |
+| MAX7219, 8 matrices, intensity 4/15 | 100 to 250 mA |
+| MAX7219, dimmed at night (intensity 1/15) | 30 to 60 mA |
 | DCF77 receiver active continuously (resynchronization at every frame) | 5 to 10 mA |
 
 With a 12 V 7 Ah lead-acid battery: about 20 to 30 hours in the continuous day
@@ -108,12 +112,13 @@ announcement (A2).
 Wiring:
 
 - Receiver output: bipolar open-collector (NPN), so pull it up with a 10 kΩ
-  resistor to 3.3 V, then to PA0. The levels become 0 V (carrier present,
-  transistor conducting) and 3.3 V (amplitude reduction, transistor blocked),
-  with no risk of 5 V on the microcontroller. If the module already has an
-  internal pull-up to its own 5 V (check with a multimeter: high level
-  measured), neutralize it if possible or make sure PA0 is 5 V tolerant; the
-  clean solution remains the external 3.3 V pull-up.
+  resistor to 3.3 V, then to PB5 (DCF_IN, J5 pin 1 on the shield). The
+  levels become 0 V (carrier present, transistor conducting) and 3.3 V
+  (amplitude reduction, transistor blocked), with no risk of 5 V on the
+  microcontroller. If the module already has an internal pull-up to its own
+  5 V (check with a multimeter: high level measured), neutralize it if
+  possible or make sure PB5 is 5 V tolerant; the clean solution remains the
+  external 3.3 V pull-up.
 - Resulting polarity: the useful edge (start of the 100 or 200 ms amplitude
   reduction) is a rising edge, and the second boundary a falling edge. The
   `inverted` option of the dsiggi module configures this convention; to be
@@ -122,7 +127,9 @@ Wiring:
 - PON pin of the module to a GPIO: low level = reception active; it allows
   cutting reception if needed (troubleshooting, noise measurement), but in
   steady state the receiver stays active since the RTC is resynchronized at
-  every frame.
+  every frame. The shield PCB does not wire PON — J5 carries only DCF_IN,
+  DCF_SIGNAL (activity-LED option through JP1/Q1), +12 V and GND — so the
+  receiver runs continuously.
 - Grounds tied at a single point on the receiver side.
 
 Decoding strategy (recommended):
@@ -191,19 +198,26 @@ class Dcf77:
 
 ## 6. Dot-matrix display
 
-- SPI chain: MOSI PA7 to the DIN of the first module, SCK PA5 to CLK, PA4 as
-  the common CS; DIN/CLK propagate from module to module in cascade. Direct
-  connection to the STM32 GPIOs, no transceiver.
+- SPI chain, as wired on the shield PCB: SPI2 — MOSI PB15 to the DIN of the
+  first module, SCK PB13 to CLK, PA8 as the common CS; DIN/CLK propagate
+  from module to module in cascade. Direct connection to the STM32 GPIOs,
+  no transceiver. The chain (CLK, DIN, CS, GND, +5 V) leaves the board on
+  screw terminal J1.
 - Feeding the matrices at ≈ 4.3 V through a series diode from the 5 V rail:
   the STM32 has no 5 V outputs (its "5 V tolerance" concerns only its
   inputs), and the MAX7219 at 5 V specifies a VIH of 3.5 V, out of reach of
   3.3 V. The diode brings its threshold below 3.3 V with margin, removes the
   74AHCT125 and reduces the LED current, hence the 7805 dissipation. Check on
-  the bench that the four intensity levels in use remain correct.
-- 5x7 font per digit: each digit occupies one 8x8 matrix; drop the seconds
-  or dim the colon if HH:MM:SS on 6 matrices is wanted. With the mcauser
-  driver (see section 7), the built-in 8x8 font of `framebuf` is an immediate
-  alternative, one digit per module.
+  the bench that the four intensity levels in use remain correct. The shield
+  PCB feeds the chain directly at 5 V: the MAX7219 VIH of 3.5 V then sits
+  above the 3.3 V drive, which usually still registers but is out of
+  specification — if unreliable SPI reception is observed on the bench,
+  insert the series diode on the matrix supply.
+- 5x7 font, one character per 8x8 matrix: HH:MM:SS fills the 64x8 row of
+  two 4-in-1 modules exactly — six digit matrices and two colon matrices
+  (see `firmware/display.py`). With the mcauser driver (see section 7), the
+  built-in 8x8 font of `framebuf` is an alternative, one character per
+  module.
 - Brightness: MAX7219 intensity register (0 to 15), driven from the battery
   voltage, the time of day (night dimming) and possibly a photoresistor on
   an ADC.
@@ -211,16 +225,18 @@ class Dcf77:
   additional module does not raise the MCU peak current but does raise the
   5 V one.
 
-Retained SPI pins (summary):
+Retained pins (summary, as wired on the shield PCB):
 
 | Signal | Nucleo pin | Destination |
 |---|---|---|
-| SPI1_SCK | PA5 | CLK of the first module (direct connection) |
-| SPI1_MOSI | PA7 | DIN of the first module (direct connection) |
-| GPIO CS | PA4 | CS of the MAX7219s (direct connection) |
-| EXTI0 | PA0 | DCF77 receiver output |
-| GPIO PON | PA1 | PON input of the receiver |
-| ADC (battery) | PC1 | Divider bridge; PA2/PA3 forbidden (REPL UART2), PA0 taken |
+| SPI2_SCK | PB13 | CLK of the first 4-in-1 module (J1) |
+| SPI2_MOSI | PB15 | DIN of the first 4-in-1 module (J1) |
+| GPIO CS | PA8 | CS of the MAX7219 chain (J1) |
+| EXTI | PB5 | DCF77 receiver signal, DCF_IN (J5) |
+| GPIO buzzer | PB0 | Sound_IN: buzzer input of the LM386 (not yet used by the firmware) |
+| GPIO buttons | PC7, PA9, PB8, PB6, PB9 | H+, H-, M+, M-, RST-sec buttons, active low (not yet used by the firmware) |
+| GPIO aux output | PB10 | Open-collector switch through Q2 and jumper JP2 (J3, not yet used) |
+| ADC (battery) | PC1 | Divider bridge on breadboard builds only; PA2/PA3 forbidden (REPL UART2) |
 | LSE | PC14/PC15 | 32 768 Hz crystal |
 
 ## 7. Firmware structure
@@ -255,7 +271,9 @@ Proposed modules:
    - keep the minimal skeleton below if a reduced driver without dependencies
      is preferred.
 4. `battery.py`: ADC reading of the divider, deep-discharge thresholds,
-   switching the matrices off.
+   switching the matrices off. The shield PCB carries no divider, so
+   `clock.py` then runs the supervision task in garbage-collection-only mode
+   (`BATTERY_PIN = None`).
 
 Typical use of the dsiggi module:
 
@@ -264,7 +282,7 @@ import machine
 import dcf77
 
 dcf77.dcf77.timer = 2                     # hardware timer for pulse measurement
-dcf = dcf77.dcf77(machine.Pin(0))         # receiver output on PA0
+dcf = dcf77.dcf77(machine.Pin("PB5"))      # receiver output on PB5 (DCF_IN)
 dcf.start()
 
 rtc = machine.RTC()
@@ -275,18 +293,18 @@ def on_valid_frame():                     # called on every valid frame
 dcf.irq([dcf.IRQ_MINUTE, dcf.IRQ_HOUR, dcf.IRQ_DST], on_valid_frame)
 ```
 
-Typical use of the mcauser module (chain of 4 matrices, HH:MM display):
+Typical use of the mcauser module (chain of 8 matrices, 64x8 buffer):
 
 ```python
 from machine import Pin, SPI
 import max7219
 
-spi = SPI(1, baudrate=1000000, polarity=0, phase=0,
-          sck=Pin('A5'), mosi=Pin('A7'))
-cs = Pin('A4', Pin.OUT, value=1)
+spi = SPI(2, baudrate=1000000, polarity=0, phase=0,
+          sck=Pin('PB13'), mosi=Pin('PB15'))
+cs = Pin('PA8', Pin.OUT, value=1)
 
-display = max7219.Matrix8x8(spi, cs, 4)   # 32x8 pixel buffer
-display.brightness(8)                     # 0 to 15, capped for the 7805
+display = max7219.Matrix8x8(spi, cs, 8)   # 64x8 pixel buffer
+display.brightness(4)                     # 0 to 15, capped for the regulator
 display.fill(0)
 display.text('14', 0, 0, 1)               # framebuf 8x8 font
 display.text('37', 16, 0, 1)
@@ -412,10 +430,13 @@ stateDiagram-v2
   filter on its supply.
 - MicroPython: the official board configuration already uses the LSE for
   the RTC; respect the reserved pins (PA2/PA3 for the REPL UART2) and the
-  project pins (PA0, PA1, PA4, PA5, PA7, PC1).
-- MAX7219 VIH: connect the 3.3 V SPI signals only to matrices fed through
-  the series diode (≈ 4.3 V), never to a direct 5 V rail; adjust on the
-  bench if the light intensity varies too much with the diode used.
+  project pins (PB13, PB15, PA8, PB5 on the shield PCB; PC1 on breadboard
+  builds fitted with the divider).
+- MAX7219 VIH: at 5 V the MAX7219 specifies a VIH of 3.5 V, above the 3.3 V
+  drive of the STM32; the series diode (≈ 4.3 V rail) restores the margin on
+  breadboard builds. The shield PCB feeds the chain at 5 V directly —
+  verify on the bench that every module registers the SPI levels; if not,
+  insert the series diode on the matrix supply.
 - LSE: since the X2 crystal is already fitted, only check in the REPL that
   the RTC uses it as its source (see section 5); the rest, loading
   capacitors included, is already wired at the factory.

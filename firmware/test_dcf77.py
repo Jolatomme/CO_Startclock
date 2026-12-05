@@ -3,7 +3,7 @@ from machine import Pin, RTC
 from dcf77_sync import Synchronizer
 
 rtc = RTC()
-sync = Synchronizer(Pin("A0"))
+sync = Synchronizer(Pin("PB5"))   # DCF_IN, as wired on the PCB
 
 async def monitor():
     while True:

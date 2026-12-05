@@ -1,4 +1,6 @@
 from machine import Pin
 from battery import Battery
-b = Battery(Pin("C1"))
+
+# Battery divider (breadboard builds; not fitted on the shield PCB)
+b = Battery(Pin("PC1"))
 print("V_bat =", round(b.voltage(), 2), "V")   # compare with a voltmeter

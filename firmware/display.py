@@ -1,4 +1,5 @@
-"""HH:MM display on four MAX7219 8x8 modules, 5x7 digits."""
+"""HH:MM:SS display on eight MAX7219 8x8 modules (two cascaded 4-in-1
+modules forming a 64x8 row), 5x7 digits, one character per module."""
 
 import max7219
 
@@ -16,11 +17,12 @@ FONT = (
     (0x06, 0x49, 0x49, 0x29, 0x1E),   # 9
 )
 
-DIGIT_X = (0, 6, 16, 22)   # start column of the four digits
-COLON_X = 13               # column of the colon
+CELL_W = 8                    # one 8x8 module per character
+DIGIT_CELLS = (0, 1, 3, 4, 6, 7)   # H H : M M : S S
+COLON_CELLS = (2, 5)
 
 class Display:
-    def __init__(self, spi, cs, n_modules=4):
+    def __init__(self, spi, cs, n_modules=8):
         self.screen = max7219.Matrix8x8(spi, cs, n_modules)
         self.spi = spi
         self.cs = cs
@@ -36,20 +38,25 @@ class Display:
             self.spi.write(bytes((0x0C, 0x00 if off else 0x01)))
         self.cs(1)
 
-    def _digit(self, value, x):
+    def _digit(self, value, cell):
+        x0 = cell * CELL_W + 1
         for i, column in enumerate(FONT[value]):
             for y in range(7):
                 if column & (1 << y):
-                    self.screen.pixel(x + i, y, 1)
+                    self.screen.pixel(x0 + i, y, 1)
 
-    def show_time(self, h, m, colon=True):
+    def _colon(self, cell):
+        x = cell * CELL_W + 3
+        self.screen.pixel(x, 2, 1)
+        self.screen.pixel(x, 5, 1)
+
+    def show_time(self, h, m, s, colon=True):
         e = self.screen
         e.fill(0)
-        self._digit(h // 10, DIGIT_X[0])
-        self._digit(h % 10, DIGIT_X[1])
-        self._digit(m // 10, DIGIT_X[2])
-        self._digit(m % 10, DIGIT_X[3])
+        digits = (h // 10, h % 10, m // 10, m % 10, s // 10, s % 10)
+        for cell, value in zip(DIGIT_CELLS, digits):
+            self._digit(value, cell)
         if colon:
-            e.pixel(COLON_X, 2, 1)
-            e.pixel(COLON_X, 5, 1)
+            for cell in COLON_CELLS:
+                self._colon(cell)
         e.show()

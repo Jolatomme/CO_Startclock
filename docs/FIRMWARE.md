@@ -12,7 +12,7 @@ CO_Startclock/
 │   ├── manifest.py          # list of modules frozen into the firmware
 │   ├── clock.py             # entry point, asyncio tasks
 │   ├── dcf77_sync.py        # dsiggi module → RTC bridge
-│   ├── display.py           # 5x7 fonts and HH:MM rendering on the MAX7219s
+│   ├── display.py           # 5x7 fonts, HH:MM:SS on the 8-matrix chain
 │   ├── battery.py           # 12 V measurement and deep-discharge protection
 │   ├── max7219.py           # mcauser library (downloaded, unmodified)
 │   ├── dcf77.py             # dsiggi library (downloaded, unmodified)
@@ -36,6 +36,28 @@ curl -o max7219.py https://raw.githubusercontent.com/mcauser/micropython-max7219
 curl -o dcf77.py https://raw.githubusercontent.com/dsiggi/micropython-dcf77/main/dcf77.py
 ```
 
+### Pin assignment imposed by the shield PCB
+
+Extracted from the KiCad netlist of `hardware/StartClock/`:
+
+| Function | STM32 pin | MicroPython | Shield |
+|---|---|---|---|
+| MAX7219 CLK | PB13 (SPI2_SCK) | `Pin("PB13")` | J1 |
+| MAX7219 DIN | PB15 (SPI2_MOSI) | `Pin("PB15")` | J1 |
+| MAX7219 CS | PA8 | `Pin("PA8")` | J1 |
+| Display power | +5 V from the LM78M05 | — | J1 |
+| DCF77 signal | PB5 | `Pin("PB5")` | J5 (DCF_IN) |
+| DCF77 power | +12 V | — | J5 |
+| Buzzer input (LM386) | PB0 | `Pin("PB0")` | not yet used |
+| Buttons H+ / H- | PC7 / PA9 | active low | not yet used |
+| Buttons M+ / M- | PB8 / PB6 | active low | not yet used |
+| Button RST sec | PB9 | active low | not yet used |
+| Aux open-collector output | PB10 (via Q2, jumper JP2) | not yet used | J3 |
+| Battery divider (breadboard builds only) | PC1 | `Pin("PC1")` | — |
+
+The receiver PON pin is not wired on the shield: J5 carries DCF_IN,
+DCF_SIGNAL (activity-LED option through JP1/Q1), +12 V and GND only.
+
 ## 2. manifest.py
 
 ```python
@@ -55,7 +77,8 @@ consumes heap RAM.
 ## 3. display.py
 
 ```python
-"""HH:MM display on four MAX7219 8x8 modules, 5x7 digits."""
+"""HH:MM:SS display on eight MAX7219 8x8 modules (two cascaded 4-in-1
+modules forming a 64x8 row), 5x7 digits, one character per module."""
 
 import max7219
 
@@ -73,11 +96,12 @@ FONT = (
     (0x06, 0x49, 0x49, 0x29, 0x1E),   # 9
 )
 
-DIGIT_X = (0, 6, 16, 22)   # start column of the four digits
-COLON_X = 13               # column of the colon
+CELL_W = 8                    # one 8x8 module per character
+DIGIT_CELLS = (0, 1, 3, 4, 6, 7)   # H H : M M : S S
+COLON_CELLS = (2, 5)
 
 class Display:
-    def __init__(self, spi, cs, n_modules=4):
+    def __init__(self, spi, cs, n_modules=8):
         self.screen = max7219.Matrix8x8(spi, cs, n_modules)
         self.spi = spi
         self.cs = cs
@@ -93,22 +117,27 @@ class Display:
             self.spi.write(bytes((0x0C, 0x00 if off else 0x01)))
         self.cs(1)
 
-    def _digit(self, value, x):
+    def _digit(self, value, cell):
+        x0 = cell * CELL_W + 1
         for i, column in enumerate(FONT[value]):
             for y in range(7):
                 if column & (1 << y):
-                    self.screen.pixel(x + i, y, 1)
+                    self.screen.pixel(x0 + i, y, 1)
 
-    def show_time(self, h, m, colon=True):
+    def _colon(self, cell):
+        x = cell * CELL_W + 3
+        self.screen.pixel(x, 2, 1)
+        self.screen.pixel(x, 5, 1)
+
+    def show_time(self, h, m, s, colon=True):
         e = self.screen
         e.fill(0)
-        self._digit(h // 10, DIGIT_X[0])
-        self._digit(h % 10, DIGIT_X[1])
-        self._digit(m // 10, DIGIT_X[2])
-        self._digit(m % 10, DIGIT_X[3])
+        digits = (h // 10, h % 10, m // 10, m % 10, s // 10, s % 10)
+        for cell, value in zip(DIGIT_CELLS, digits):
+            self._digit(value, cell)
         if colon:
-            e.pixel(COLON_X, 2, 1)
-            e.pixel(COLON_X, 5, 1)
+            for cell in COLON_CELLS:
+                self._colon(cell)
         e.show()
 ```
 
@@ -133,6 +162,9 @@ class Battery:
         # 16-read average to filter LED noise
         return sum(self.adc.read_u16() for _ in range(16)) / 16 * GAIN
 ```
+
+The shield PCB carries no divider; `clock.py` then runs the supervision task
+in garbage-collection-only mode (`BATTERY_PIN = None`).
 
 ## 5. dcf77_sync.py
 
@@ -185,10 +217,14 @@ class Synchronizer:
 ## 6. clock.py
 
 ```python
-"""DCF77 clock on a Nucleo STM32L152RE — entry point.
+"""DCF77 start clock on a Nucleo STM32L152RE — entry point.
 
-asyncio tasks: display (4 Hz), battery (1/min), DCF77 synchronization
-(woken by interrupt). Modules frozen into the firmware.
+asyncio tasks: display (4 Hz), battery supervision (1/min), DCF77
+synchronization (woken by interrupt). Modules frozen into the firmware.
+
+Pin assignment imposed by the StartClock shield PCB (extracted from the
+KiCad netlist, see docs/OVERVIEW.md): MAX7219 chain on SPI2
+(SCK PB13, MOSI PB15), CS on PA8, DCF77 receiver signal on PB5.
 """
 
 import asyncio
@@ -199,10 +235,18 @@ from display import Display
 from battery import Battery, ALERT_THRESHOLD, CUTOFF_THRESHOLD
 from dcf77_sync import Synchronizer
 
-DAY_BRIGHTNESS, NIGHT_BRIGHTNESS = 8, 2   # caps the 5 V rail current (7805)
-LOW_BATTERY_BRIGHTNESS = 4
+# Brightness caps: the 8-matrix chain doubles the LED current of the
+# original 4-module design, so the caps are halved to keep the 5 V rail
+# within the budget of the LM78M05 (see docs/OVERVIEW.md).
+DAY_BRIGHTNESS, NIGHT_BRIGHTNESS = 4, 1
+LOW_BATTERY_BRIGHTNESS = 2
 DIM_VOLTAGE = 11.3
 NIGHT_HOURS = (22, 23, 0, 1, 2, 3, 4, 5, 6)
+
+# The shield PCB has no battery divider. On builds that have one (e.g. the
+# breadboard realization, 100 k / 33 k divider on PC1), set it here:
+# BATTERY_PIN = Pin("PC1")
+BATTERY_PIN = None
 
 def brightness_level(hour, v_bat):
     maxi = NIGHT_BRIGHTNESS if hour in NIGHT_HOURS else DAY_BRIGHTNESS
@@ -216,27 +260,31 @@ async def display_task(disp, rtc, sync, state):
         if not state["display_off"]:
             disp.brightness(brightness_level(h, state["v_bat"]))
             blink = sync.signal_lost and (s % 2)
-            disp.show_time(h, mi, colon=not blink)
+            disp.show_time(h, mi, s, colon=not blink)
         await asyncio.sleep_ms(250)
 
 async def battery_task(bat, state):
+    """Battery supervision and memory hygiene, once per minute.
+
+    On builds without a battery divider (the shield PCB), bat is None and
+    only the garbage collection runs."""
     while True:
-        state["v_bat"] = bat.voltage()
-        if state["v_bat"] < ALERT_THRESHOLD:
-            state["display_off"] = True    # off until restart
-        if state["v_bat"] < CUTOFF_THRESHOLD:
-            state["cutoff"] = True         # the high-side MOSFET opens
-        gc.collect()                      # memory hygiene: once per minute
+        if bat is not None:
+            state["v_bat"] = bat.voltage()
+            if state["v_bat"] < ALERT_THRESHOLD:
+                state["display_off"] = True    # off until restart
+            if state["v_bat"] < CUTOFF_THRESHOLD:
+                state["cutoff"] = True         # the high-side MOSFET opens
+        gc.collect()                            # memory hygiene: once per minute
         await asyncio.sleep(60)
 
 def start():
-    spi = SPI(1, baudrate=1_000_000, polarity=0, phase=0,
-              sck=Pin("A5"), mosi=Pin("A7"))
-    disp = Display(spi, Pin("A4", Pin.OUT, value=1))
-    bat = Battery(Pin("C1"))   # NOT PA3: reserved by the REPL (UART2)
-    Pin("A1", Pin.OUT, value=0)           # PON: reception always active
+    spi = SPI(2, baudrate=1_000_000, polarity=0, phase=0,
+              sck=Pin("PB13"), mosi=Pin("PB15"))   # SPI2, as wired on the PCB
+    disp = Display(spi, Pin("PA8", Pin.OUT, value=1))
     rtc = RTC()
-    sync = Synchronizer(Pin("A0"))
+    sync = Synchronizer(Pin("PB5"))                # DCF_IN, as wired on the PCB
+    bat = Battery(BATTERY_PIN) if BATTERY_PIN else None
     state = {"display_off": False, "cutoff": False, "v_bat": 12.0}
 
     async def main():
@@ -262,10 +310,10 @@ clock.start()
 from machine import Pin, SPI
 from display import Display
 
-spi = SPI(1, baudrate=1_000_000, polarity=0, phase=0,
-          sck=Pin("A5"), mosi=Pin("A7"))
-disp = Display(spi, Pin("A4", Pin.OUT, value=1))
-disp.show_time(12, 34)     # expected: 12:34 lit continuously
+spi = SPI(2, baudrate=1_000_000, polarity=0, phase=0,
+          sck=Pin("PB13"), mosi=Pin("PB15"))
+disp = Display(spi, Pin("PA8", Pin.OUT, value=1))
+disp.show_time(12, 34, 56)   # expected: 12:34:56 lit continuously
 ```
 
 `test_dcf77.py` (let it run for several minutes, in a window away from
@@ -277,7 +325,7 @@ from machine import Pin, RTC
 from dcf77_sync import Synchronizer
 
 rtc = RTC()
-sync = Synchronizer(Pin("A0"))
+sync = Synchronizer(Pin("PB5"))   # DCF_IN, as wired on the PCB
 
 async def monitor():
     while True:
@@ -293,7 +341,9 @@ asyncio.run(monitor())
 ```python
 from machine import Pin
 from battery import Battery
-b = Battery(Pin("C1"))
+
+# Battery divider (breadboard builds; not fitted on the shield PCB)
+b = Battery(Pin("PC1"))
 print("V_bat =", round(b.voltage(), 2), "V")   # compare with a voltmeter
 ```
 
@@ -388,20 +438,23 @@ reception, read again) confirms it.
 Pin conflicts found in the official configuration, to be respected:
 
 - PA2 and PA3 are reserved by the REPL on UART2 (ST-LINK port): no project
-  pin must use them, hence the divider bridge on PC1;
-- PA5 carries the green LD2 LED in addition to SPI1_SCK: the LED will
-  flicker with the SPI clock, with no electrical consequence;
-- PA4 is the default NSS of SPI3: no effect since SPI3 is not initialized.
+  pin must use them, hence the divider bridge on PC1 on breadboard builds;
+- the SPI2 defaults of this board are SCK PB13 and MOSI PB15, exactly the
+  pins the shield PCB wires to the MAX7219 chain;
+- LD2, the green LED, sits on PA5 (SPI1_SCK): irrelevant here since the
+  chain runs on SPI2;
+- PB5 is Arduino pin D4 and PA8 is D7 on the Arduino header, handy when
+  probing with the wire labels of the first implementation.
 
 ## 12. Commissioning (recommended order)
 
 1. Flash the firmware, check the REPL and `gc.mem_free()`.
-2. Display test alone (matrices fed at ≈ 4.3 V through the series diode):
-   `test_display.py`.
-3. Battery measurement: `test_battery.py`, compare with a voltmeter, adjust
-   `GAIN` if needed.
+2. Display test alone (chain fed at 5 V from the shield, or through the
+   series diode on breadboard builds): `test_display.py`.
+3. Battery measurement, on builds fitted with the divider:
+   `test_battery.py`, compare with a voltmeter, adjust `GAIN` if needed.
 4. DCF77 receiver fed through its RC filter, away from the LEDs:
    `test_dcf77.py` until valid frames are obtained over several minutes.
 5. Copy `main.py`, final power from the 12 V battery, check the heating of
-   the 7805 by touch after one hour.
+   the regulator (7805 / LM78M05) by touch after one hour.
 6. Track `gc.mem_free()` and the drift over 48 h before closing the case.

@@ -21,11 +21,11 @@ More theoretical details on the project
   77.5 kHz), with the RTC resynchronized at every valid minute frame
 - Falls back to the internal RTC (32 768 kHz LSE crystal) when the DCF77
   signal is unavailable; the colon blinks to report the signal loss
-- Time display on 4 to 6 MAX7219 8x8 LED dot-matrix modules (HH:MM, or
-  HH:MM:SS with 6 modules)
+- Time display HH:MM:SS on two cascaded 4-in-1 MAX7219 modules (eight 8x8
+  matrices forming a 64x8 row), as expected from a start clock
 - Automatic summer/winter changeover, taken from the CEST flag of the frame
-- Battery supervision: night dimming, low-battery dimming, deep-discharge
-  protection
+- Night dimming, plus low-battery dimming and deep-discharge protection on
+  builds fitted with the battery divider
 - Built on MicroPython, with the application frozen into a trimmed firmware
   build
 
@@ -41,9 +41,12 @@ More theoretical details on the project
 ## Hardware
 
 The clock is built around a **Nucleo-64 STM32L152RE** (internal RTC on a
-32 768 Hz LSE crystal), a **DCF77 receiver module** and **4 to 6 MAX7219
-8x8 LED matrices**, powered from a 12 V battery through a 7805 linear
-regulator (chosen for total radio silence near the 77.5 kHz receiver).
+32 768 Hz LSE crystal), a **DCF77 receiver module** and **two cascaded
+4-in-1 MAX7219 modules** (eight 8x8 matrices, a 64x8 row showing
+HH:MM:SS), powered from a 12 V battery through a linear regulator (chosen
+for total radio silence near the 77.5 kHz receiver). The pin assignment is
+imposed by the shield PCB and documented in
+[docs/OVERVIEW.md](docs/OVERVIEW.md).
 
 Two realizations are available:
 
