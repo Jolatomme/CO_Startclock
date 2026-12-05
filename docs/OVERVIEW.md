@@ -249,8 +249,9 @@ the PYBFLASH drive.
 
 Proposed modules:
 
-1. `clock.py` (entry point): main loop, display refreshed every second from
-   `machine.RTC`.
+1. `clock.py` (entry point): asyncio tasks; the display ticks exactly on
+   the RTC second boundary (the sub-second field counts down 255 -> 0 in
+   256 Hz ticks), with an immediate redraw after every button press.
 2. `dcf77.py`: decoding and RTC setting. Two possible routes:
    - reuse the micropython-dcf77 module by dsiggi, referenced by the
      awesome-micropython list (original repository on GitHub, now maintained
@@ -286,7 +287,13 @@ Proposed modules:
    accumulated offset. The buttons are wired active low (pulled-up
    inputs) and debounced by polling at 20 Hz; a short press steps once,
    and holding a button auto-repeats the step — after 0.5 s, then every
-   0.25 s.
+   0.25 s. The debounce follows the polled asyncio pattern of
+   [peterhinch/micropython-async](https://github.com/peterhinch/micropython-async);
+   the irq-based Pushbutton class is deliberately not used, as it
+   allocates in interrupt context (rule 2 below). The debounce runs on
+   the asyncio tick (SysTick), never on the RTC: the RTC is only read
+   and rewritten when a press registers and keeps ticking in hardware
+   meanwhile, so button handling cannot affect the clock's precision.
 
 Typical use of the dsiggi module:
 
@@ -370,11 +377,12 @@ the available heap shrinks to a fraction of that. The following rules apply:
    limit themselves to timestamping and waking a task.
 3. Clean up regularly with `gc.collect()` and watch `gc.mem_free()`; limit
    the formatted strings for the display (at most one per second).
-4. Low refresh rate: 4 to 8 display updates per second are enough, leaving
-   the processor dormant almost all of the time.
+4. Low refresh rate: one display update per second, aligned to the RTC
+   second boundary, is enough (plus immediate updates after button
+   presses), leaving the processor dormant almost all of the time.
 
-Asynchronous task architecture (`asyncio` built into MicroPython): four
-cooperative coroutines are enough (display, battery, buttons,
+Asynchronous task architecture (`asyncio` built into MicroPython): five
+cooperative coroutines are enough (display, refresh, battery, buttons,
 synchronization), DCF77 decoding remaining interrupt-driven.
 
 ```python
@@ -391,7 +399,13 @@ def irq_dcf77(p):                        # minimal ISR, no allocation
 async def display_task():
     while True:
         show_time(rtc.datetime())
-        await asyncio.sleep_ms(250)      # 4 refreshes per second
+        dt = rtc.datetime()
+        await asyncio.sleep_ms((dt[7] + 1) * 1000 // 256)   # next second boundary
+
+async def refresh_task():
+    while True:
+        await dirty.wait()               # woken by every button step
+        show_time(rtc.datetime())
 
 async def sync_task():
     while True:
@@ -411,6 +425,7 @@ async def buttons_task():
 
 async def main():
     asyncio.create_task(display_task())
+    asyncio.create_task(refresh_task())
     asyncio.create_task(battery_task())
     asyncio.create_task(buttons_task())
     await sync_task()
@@ -419,7 +434,7 @@ gc.collect()
 asyncio.run(main())
 ```
 
-The memory overhead of `asyncio` is of the order of a few kilobytes for four
+The memory overhead of `asyncio` is of the order of a few kilobytes for five
 tasks: acceptable on this board provided the modules are frozen. If the heap
 becomes critical, the fallback is a classic super-loop (`while True` with
 `time.sleep_ms`), the DCF77 interrupt remaining the only event mechanism.

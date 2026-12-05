@@ -1,8 +1,14 @@
 """DCF77 start clock on a Nucleo STM32L152RE — entry point.
 
-asyncio tasks: display (4 Hz), battery supervision (1/min), buttons
-(20 Hz polling), DCF77 synchronization (woken by interrupt). Modules
-frozen into the firmware.
+asyncio tasks: display (ticking exactly on the RTC second boundary),
+refresh (immediate redraw after a button press), battery supervision
+(1/min), buttons (20 Hz polling), DCF77 synchronization (woken by
+interrupt). Modules frozen into the firmware.
+
+All timing runs on the asyncio tick (SysTick); the RTC is a pure
+timekeeping peripheral that software only reads and, on operator
+adjustments or DCF77 resynchronization, rewrites — never a scheduling
+source (no rtc.wakeup), so nothing can interfere with its precision.
 
 Pin assignment imposed by the StartClock shield PCB (extracted from the
 KiCad netlist, see docs/OVERVIEW.md): MAX7219 chain on SPI2
@@ -38,14 +44,28 @@ def brightness_level(hour, v_bat):
         maxi = min(maxi, LOW_BATTERY_BRIGHTNESS)
     return maxi
 
+def render(disp, rtc, sync, state):
+    _, _, _, _, h, mi, s, _ = rtc.datetime()
+    if not state["display_off"]:
+        disp.brightness(brightness_level(h, state["v_bat"]))
+        blink = sync.signal_lost and (s % 2)
+        disp.show_time(h, mi, s, colon=not blink)
+
 async def display_task(disp, rtc, sync, state):
+    # Ticks exactly on the RTC second boundary: the sub-second field
+    # counts down 255 -> 0 in 256 Hz ticks, so the digits change within
+    # milliseconds of the true second. Reading the time after each render
+    # self-compensates the rendering time.
     while True:
-        _, _, _, _, h, mi, s, _ = rtc.datetime()
-        if not state["display_off"]:
-            disp.brightness(brightness_level(h, state["v_bat"]))
-            blink = sync.signal_lost and (s % 2)
-            disp.show_time(h, mi, s, colon=not blink)
-        await asyncio.sleep_ms(250)
+        render(disp, rtc, sync, state)
+        dt = rtc.datetime()
+        await asyncio.sleep_ms((dt[7] + 1) * 1000 // 256)
+
+async def refresh_task(disp, rtc, sync, state, dirty):
+    # Immediate redraw when the buttons move the time
+    while True:
+        await dirty.wait()
+        render(disp, rtc, sync, state)
 
 async def battery_task(bat, state):
     """Battery supervision and memory hygiene, once per minute.
@@ -68,8 +88,9 @@ def start():
     disp = Display(spi, Pin("PA8", Pin.OUT, value=1))
     rtc = RTC()
     sync = Synchronizer(Pin("PB5"))                # DCF_IN, as wired on the PCB
+    dirty = asyncio.ThreadSafeFlag()              # buttons -> display refresh
     # Buttons to ground, as wired on the PCB: pulled-up inputs, active low
-    buttons = Buttons(rtc, sync, {
+    buttons = Buttons(rtc, sync, dirty, {
         "Hplus": Pin("PC7", Pin.IN, Pin.PULL_UP),
         "Hminus": Pin("PA9", Pin.IN, Pin.PULL_UP),
         "Mplus": Pin("PB8", Pin.IN, Pin.PULL_UP),
@@ -81,6 +102,7 @@ def start():
 
     async def main():
         asyncio.create_task(display_task(disp, rtc, sync, state))
+        asyncio.create_task(refresh_task(disp, rtc, sync, state, dirty))
         asyncio.create_task(battery_task(bat, state))
         asyncio.create_task(buttons.run())
         await sync.run(rtc)

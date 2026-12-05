@@ -250,10 +250,19 @@ resynchronization. Without reception the buttons simply set the clock,
 and the next valid frame restores the official time plus the accumulated
 offset.
 
-The shield wires each button between its GPIO and ground, so the pins
-are pulled up and a press reads low. A short press steps once; holding a
-button auto-repeats the step after HOLD_POLLS polls (500 ms), then once
-every REPEAT_POLLS polls (250 ms).
+Debouncing follows the polled asyncio pattern of
+peterhinch/micropython-async (Switch/Pushbutton): a level must persist
+across polls to register. The irq-based Pushbutton class is deliberately
+not used: it allocates in interrupt context, which this project forbids
+(docs/OVERVIEW.md, section 7 bis). The debounce runs on the asyncio
+tick (SysTick), never on the RTC: the RTC is only read and rewritten
+when a press actually registers, and it keeps ticking in hardware
+meanwhile, so button handling cannot affect the clock's precision.
+
+A short press steps once; holding a button auto-repeats the step after
+HOLD_POLLS polls (500 ms), then once every REPEAT_POLLS polls (250 ms).
+Each registered press sets the `dirty` flag so the display refreshes
+immediately instead of waiting for the next second boundary.
 """
 
 import asyncio
@@ -268,10 +277,11 @@ REPEAT_POLLS = 5      # one step every N polls while held (250 ms)
 STEPS = {"Hplus": 60, "Hminus": -60, "Mplus": 1, "Mminus": -1}
 
 class Buttons:
-    def __init__(self, rtc, sync, pins):
+    def __init__(self, rtc, sync, dirty, pins):
         # pins: button name (as on the schematic) -> pulled-up input Pin
         self.rtc = rtc
         self.sync = sync
+        self.dirty = dirty
         self.names = tuple(pins)
         self.pins = [pins[name] for name in self.names]
         self.stable = [STABLE_RELEASED] * len(self.pins)
@@ -288,6 +298,7 @@ class Buttons:
             step = STEPS[name]
             self.rtc.datetime(shift_minutes(self.rtc.datetime(), step))
             self.sync.offset_min += step         # kept across resynchronizations
+        self.dirty.set()                         # immediate display refresh
 
     async def run(self):
         # Debounce by polling: a press registers only after the button has
@@ -318,9 +329,15 @@ class Buttons:
 ```python
 """DCF77 start clock on a Nucleo STM32L152RE — entry point.
 
-asyncio tasks: display (4 Hz), battery supervision (1/min), buttons
-(20 Hz polling), DCF77 synchronization (woken by interrupt). Modules
-frozen into the firmware.
+asyncio tasks: display (ticking exactly on the RTC second boundary),
+refresh (immediate redraw after a button press), battery supervision
+(1/min), buttons (20 Hz polling), DCF77 synchronization (woken by
+interrupt). Modules frozen into the firmware.
+
+All timing runs on the asyncio tick (SysTick); the RTC is a pure
+timekeeping peripheral that software only reads and, on operator
+adjustments or DCF77 resynchronization, rewrites — never a scheduling
+source (no rtc.wakeup), so nothing can interfere with its precision.
 
 Pin assignment imposed by the StartClock shield PCB (extracted from the
 KiCad netlist, see docs/OVERVIEW.md): MAX7219 chain on SPI2
@@ -356,14 +373,28 @@ def brightness_level(hour, v_bat):
         maxi = min(maxi, LOW_BATTERY_BRIGHTNESS)
     return maxi
 
+def render(disp, rtc, sync, state):
+    _, _, _, _, h, mi, s, _ = rtc.datetime()
+    if not state["display_off"]:
+        disp.brightness(brightness_level(h, state["v_bat"]))
+        blink = sync.signal_lost and (s % 2)
+        disp.show_time(h, mi, s, colon=not blink)
+
 async def display_task(disp, rtc, sync, state):
+    # Ticks exactly on the RTC second boundary: the sub-second field
+    # counts down 255 -> 0 in 256 Hz ticks, so the digits change within
+    # milliseconds of the true second. Reading the time after each render
+    # self-compensates the rendering time.
     while True:
-        _, _, _, _, h, mi, s, _ = rtc.datetime()
-        if not state["display_off"]:
-            disp.brightness(brightness_level(h, state["v_bat"]))
-            blink = sync.signal_lost and (s % 2)
-            disp.show_time(h, mi, s, colon=not blink)
-        await asyncio.sleep_ms(250)
+        render(disp, rtc, sync, state)
+        dt = rtc.datetime()
+        await asyncio.sleep_ms((dt[7] + 1) * 1000 // 256)
+
+async def refresh_task(disp, rtc, sync, state, dirty):
+    # Immediate redraw when the buttons move the time
+    while True:
+        await dirty.wait()
+        render(disp, rtc, sync, state)
 
 async def battery_task(bat, state):
     """Battery supervision and memory hygiene, once per minute.
@@ -386,8 +417,9 @@ def start():
     disp = Display(spi, Pin("PA8", Pin.OUT, value=1))
     rtc = RTC()
     sync = Synchronizer(Pin("PB5"))                # DCF_IN, as wired on the PCB
+    dirty = asyncio.ThreadSafeFlag()              # buttons -> display refresh
     # Buttons to ground, as wired on the PCB: pulled-up inputs, active low
-    buttons = Buttons(rtc, sync, {
+    buttons = Buttons(rtc, sync, dirty, {
         "Hplus": Pin("PC7", Pin.IN, Pin.PULL_UP),
         "Hminus": Pin("PA9", Pin.IN, Pin.PULL_UP),
         "Mplus": Pin("PB8", Pin.IN, Pin.PULL_UP),
@@ -399,6 +431,7 @@ def start():
 
     async def main():
         asyncio.create_task(display_task(disp, rtc, sync, state))
+        asyncio.create_task(refresh_task(disp, rtc, sync, state, dirty))
         asyncio.create_task(battery_task(bat, state))
         asyncio.create_task(buttons.run())
         await sync.run(rtc)
@@ -472,7 +505,8 @@ class SyncStub:
 
 rtc = RTC()
 sync = SyncStub()
-buttons = Buttons(rtc, sync, {
+dirty = asyncio.ThreadSafeFlag()
+buttons = Buttons(rtc, sync, dirty, {
     "Hplus": Pin("PC7", Pin.IN, Pin.PULL_UP),
     "Hminus": Pin("PA9", Pin.IN, Pin.PULL_UP),
     "Mplus": Pin("PB8", Pin.IN, Pin.PULL_UP),
@@ -481,16 +515,13 @@ buttons = Buttons(rtc, sync, {
 })
 
 async def monitor():
-    # expected: H+ / H- step the hour, M+ / M- step the minute,
-    # RST-sec zeroes the seconds, offset follows the presses;
-    # holding a button repeats its step (after 0.5 s, then every 0.25 s)
-    prev = None
+    # expected: each press (and each auto-repeat step) prints immediately;
+    # H+ / H- step the hour, M+ / M- step the minute, RST-sec zeroes the
+    # seconds, offset follows the presses; holding a button repeats its
+    # step (after 0.5 s, then every 0.25 s)
     while True:
-        now = rtc.datetime()[4:7]
-        if now != prev:
-            print("time:", now, " offset:", sync.offset_min, "min")
-            prev = now
-        await asyncio.sleep_ms(100)
+        await dirty.wait()
+        print("time:", rtc.datetime()[4:7], " offset:", sync.offset_min, "min")
 
 async def main():
     asyncio.create_task(buttons.run())
@@ -570,8 +601,8 @@ modules and from the absence of allocations in the ISRs):
 
 | Firmware (application frozen in both) | `firmware.bin` (512 KB flash) | Statics `.data`+`.bss` (80 KB SRAM) |
 |---|---|---|
-| Standard NUCLEO_L152RE | 312,224 B (59.6 %) | 2,464 B |
-| Trimmed NUCLEO_L152RE_CLOCK | 301,540 B (57.5 %, −10.7 KB) | 2,352 B |
+| Standard NUCLEO_L152RE | 312,424 B (59.6 %) | 2,464 B |
+| Trimmed NUCLEO_L152RE_CLOCK | 301,744 B (57.6 %, −10.7 KB) | 2,352 B |
 
 The RAM is split by the linker script (`stm32l152xe.ld`): statics
 ≈ 2.5 KB + Python heap ≈ 61 KB (`_ebss` to `_sstack`) + main stack

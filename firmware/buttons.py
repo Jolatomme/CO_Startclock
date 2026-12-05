@@ -10,10 +10,19 @@ resynchronization. Without reception the buttons simply set the clock,
 and the next valid frame restores the official time plus the accumulated
 offset.
 
-The shield wires each button between its GPIO and ground, so the pins
-are pulled up and a press reads low. A short press steps once; holding a
-button auto-repeats the step after HOLD_POLLS polls (500 ms), then once
-every REPEAT_POLLS polls (250 ms).
+Debouncing follows the polled asyncio pattern of
+peterhinch/micropython-async (Switch/Pushbutton): a level must persist
+across polls to register. The irq-based Pushbutton class is deliberately
+not used: it allocates in interrupt context, which this project forbids
+(docs/OVERVIEW.md, section 7 bis). The debounce runs on the asyncio
+tick (SysTick), never on the RTC: the RTC is only read and rewritten
+when a press actually registers, and it keeps ticking in hardware
+meanwhile, so button handling cannot affect the clock's precision.
+
+A short press steps once; holding a button auto-repeats the step after
+HOLD_POLLS polls (500 ms), then once every REPEAT_POLLS polls (250 ms).
+Each registered press sets the `dirty` flag so the display refreshes
+immediately instead of waiting for the next second boundary.
 """
 
 import asyncio
@@ -28,10 +37,11 @@ REPEAT_POLLS = 5      # one step every N polls while held (250 ms)
 STEPS = {"Hplus": 60, "Hminus": -60, "Mplus": 1, "Mminus": -1}
 
 class Buttons:
-    def __init__(self, rtc, sync, pins):
+    def __init__(self, rtc, sync, dirty, pins):
         # pins: button name (as on the schematic) -> pulled-up input Pin
         self.rtc = rtc
         self.sync = sync
+        self.dirty = dirty
         self.names = tuple(pins)
         self.pins = [pins[name] for name in self.names]
         self.stable = [STABLE_RELEASED] * len(self.pins)
@@ -48,6 +58,7 @@ class Buttons:
             step = STEPS[name]
             self.rtc.datetime(shift_minutes(self.rtc.datetime(), step))
             self.sync.offset_min += step         # kept across resynchronizations
+        self.dirty.set()                         # immediate display refresh
 
     async def run(self):
         # Debounce by polling: a press registers only after the button has

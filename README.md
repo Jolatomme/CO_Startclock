@@ -27,7 +27,10 @@ More theoretical details on the project
   the gate a few minutes before their official start — and RST-sec
   zeroes the seconds; holding a button repeats its step
 - Time display HH:MM:SS on two cascaded 4-in-1 MAX7219 modules (eight 8x8
-  matrices forming a 64x8 row), as expected from a start clock
+  matrices forming a 64x8 row), as expected from a start clock; the
+  digits tick exactly on the RTC second boundary, and button debouncing
+  runs on the asyncio tick — the RTC is never used for scheduling, so
+  nothing can interfere with its precision
 - Automatic summer/winter changeover, taken from the CEST flag of the frame
 - Night dimming, plus low-battery dimming and deep-discharge protection on
   builds fitted with the battery divider
