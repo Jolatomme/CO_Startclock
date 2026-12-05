@@ -21,7 +21,7 @@ meanwhile, so button handling cannot affect the clock's precision.
 
 A short press steps once; holding a button auto-repeats the step after
 HOLD_POLLS polls (500 ms), then once every REPEAT_POLLS polls (250 ms).
-Each registered press sets the `dirty` flag so the display refreshes
+Each registered press sets the `redraw` flag so the display refreshes
 immediately instead of waiting for the next second boundary.
 """
 
@@ -37,11 +37,11 @@ REPEAT_POLLS = 5      # one step every N polls while held (250 ms)
 STEPS = {"Hplus": 60, "Hminus": -60, "Mplus": 1, "Mminus": -1}
 
 class Buttons:
-    def __init__(self, rtc, sync, dirty, pins):
+    def __init__(self, rtc, sync, redraw, pins):
         # pins: button name (as on the schematic) -> pulled-up input Pin
         self.rtc = rtc
         self.sync = sync
-        self.dirty = dirty
+        self.redraw = redraw
         self.names = tuple(pins)
         self.pins = [pins[name] for name in self.names]
         self.stable = [STABLE_RELEASED] * len(self.pins)
@@ -58,7 +58,7 @@ class Buttons:
             step = STEPS[name]
             self.rtc.datetime(shift_minutes(self.rtc.datetime(), step))
             self.sync.offset_min += step         # kept across resynchronizations
-        self.dirty.set()                         # immediate display refresh
+        self.redraw.set()                         # immediate display refresh
 
     async def run(self):
         # Debounce by polling: a press registers only after the button has

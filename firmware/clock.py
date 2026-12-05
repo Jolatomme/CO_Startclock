@@ -61,10 +61,10 @@ async def display_task(disp, rtc, sync, state):
         dt = rtc.datetime()
         await asyncio.sleep_ms((dt[7] + 1) * 1000 // 256)
 
-async def refresh_task(disp, rtc, sync, state, dirty):
+async def refresh_task(disp, rtc, sync, state, redraw):
     # Immediate redraw when the buttons move the time
     while True:
-        await dirty.wait()
+        await redraw.wait()
         render(disp, rtc, sync, state)
 
 async def battery_task(bat, state):
@@ -88,9 +88,9 @@ def start():
     disp = Display(spi, Pin("PA8", Pin.OUT, value=1))
     rtc = RTC()
     sync = Synchronizer(Pin("PB5"))                # DCF_IN, as wired on the PCB
-    dirty = asyncio.ThreadSafeFlag()              # buttons -> display refresh
+    redraw = asyncio.ThreadSafeFlag()              # buttons -> display refresh
     # Buttons to ground, as wired on the PCB: pulled-up inputs, active low
-    buttons = Buttons(rtc, sync, dirty, {
+    buttons = Buttons(rtc, sync, redraw, {
         "Hplus": Pin("PC7", Pin.IN, Pin.PULL_UP),
         "Hminus": Pin("PA9", Pin.IN, Pin.PULL_UP),
         "Mplus": Pin("PB8", Pin.IN, Pin.PULL_UP),
@@ -102,7 +102,7 @@ def start():
 
     async def main():
         asyncio.create_task(display_task(disp, rtc, sync, state))
-        asyncio.create_task(refresh_task(disp, rtc, sync, state, dirty))
+        asyncio.create_task(refresh_task(disp, rtc, sync, state, redraw))
         asyncio.create_task(battery_task(bat, state))
         asyncio.create_task(buttons.run())
         await sync.run(rtc)

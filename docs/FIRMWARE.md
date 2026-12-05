@@ -261,7 +261,7 @@ meanwhile, so button handling cannot affect the clock's precision.
 
 A short press steps once; holding a button auto-repeats the step after
 HOLD_POLLS polls (500 ms), then once every REPEAT_POLLS polls (250 ms).
-Each registered press sets the `dirty` flag so the display refreshes
+Each registered press sets the `redraw` flag so the display refreshes
 immediately instead of waiting for the next second boundary.
 """
 
@@ -277,11 +277,11 @@ REPEAT_POLLS = 5      # one step every N polls while held (250 ms)
 STEPS = {"Hplus": 60, "Hminus": -60, "Mplus": 1, "Mminus": -1}
 
 class Buttons:
-    def __init__(self, rtc, sync, dirty, pins):
+    def __init__(self, rtc, sync, redraw, pins):
         # pins: button name (as on the schematic) -> pulled-up input Pin
         self.rtc = rtc
         self.sync = sync
-        self.dirty = dirty
+        self.redraw = redraw
         self.names = tuple(pins)
         self.pins = [pins[name] for name in self.names]
         self.stable = [STABLE_RELEASED] * len(self.pins)
@@ -298,7 +298,7 @@ class Buttons:
             step = STEPS[name]
             self.rtc.datetime(shift_minutes(self.rtc.datetime(), step))
             self.sync.offset_min += step         # kept across resynchronizations
-        self.dirty.set()                         # immediate display refresh
+        self.redraw.set()                         # immediate display refresh
 
     async def run(self):
         # Debounce by polling: a press registers only after the button has
@@ -390,10 +390,10 @@ async def display_task(disp, rtc, sync, state):
         dt = rtc.datetime()
         await asyncio.sleep_ms((dt[7] + 1) * 1000 // 256)
 
-async def refresh_task(disp, rtc, sync, state, dirty):
+async def refresh_task(disp, rtc, sync, state, redraw):
     # Immediate redraw when the buttons move the time
     while True:
-        await dirty.wait()
+        await redraw.wait()
         render(disp, rtc, sync, state)
 
 async def battery_task(bat, state):
@@ -417,9 +417,9 @@ def start():
     disp = Display(spi, Pin("PA8", Pin.OUT, value=1))
     rtc = RTC()
     sync = Synchronizer(Pin("PB5"))                # DCF_IN, as wired on the PCB
-    dirty = asyncio.ThreadSafeFlag()              # buttons -> display refresh
+    redraw = asyncio.ThreadSafeFlag()              # buttons -> display refresh
     # Buttons to ground, as wired on the PCB: pulled-up inputs, active low
-    buttons = Buttons(rtc, sync, dirty, {
+    buttons = Buttons(rtc, sync, redraw, {
         "Hplus": Pin("PC7", Pin.IN, Pin.PULL_UP),
         "Hminus": Pin("PA9", Pin.IN, Pin.PULL_UP),
         "Mplus": Pin("PB8", Pin.IN, Pin.PULL_UP),
@@ -431,7 +431,7 @@ def start():
 
     async def main():
         asyncio.create_task(display_task(disp, rtc, sync, state))
-        asyncio.create_task(refresh_task(disp, rtc, sync, state, dirty))
+        asyncio.create_task(refresh_task(disp, rtc, sync, state, redraw))
         asyncio.create_task(battery_task(bat, state))
         asyncio.create_task(buttons.run())
         await sync.run(rtc)
@@ -505,8 +505,8 @@ class SyncStub:
 
 rtc = RTC()
 sync = SyncStub()
-dirty = asyncio.ThreadSafeFlag()
-buttons = Buttons(rtc, sync, dirty, {
+redraw = asyncio.ThreadSafeFlag()
+buttons = Buttons(rtc, sync, redraw, {
     "Hplus": Pin("PC7", Pin.IN, Pin.PULL_UP),
     "Hminus": Pin("PA9", Pin.IN, Pin.PULL_UP),
     "Mplus": Pin("PB8", Pin.IN, Pin.PULL_UP),
@@ -520,7 +520,7 @@ async def monitor():
     # seconds, offset follows the presses; holding a button repeats its
     # step (after 0.5 s, then every 0.25 s)
     while True:
-        await dirty.wait()
+        await redraw.wait()
         print("time:", rtc.datetime()[4:7], " offset:", sync.offset_min, "min")
 
 async def main():
@@ -602,7 +602,7 @@ modules and from the absence of allocations in the ISRs):
 | Firmware (application frozen in both) | `firmware.bin` (512 KB flash) | Statics `.data`+`.bss` (80 KB SRAM) |
 |---|---|---|
 | Standard NUCLEO_L152RE | 312,424 B (59.6 %) | 2,464 B |
-| Trimmed NUCLEO_L152RE_CLOCK | 301,744 B (57.6 %, −10.7 KB) | 2,352 B |
+| Trimmed NUCLEO_L152RE_CLOCK | 301,740 B (57.6 %, −10.7 KB) | 2,352 B |
 
 The RAM is split by the linker script (`stm32l152xe.ld`): statics
 ≈ 2.5 KB + Python heap ≈ 61 KB (`_ebss` to `_sstack`) + main stack

@@ -8,8 +8,8 @@ class SyncStub:
 
 rtc = RTC()
 sync = SyncStub()
-dirty = asyncio.ThreadSafeFlag()
-buttons = Buttons(rtc, sync, dirty, {
+redraw = asyncio.ThreadSafeFlag()
+buttons = Buttons(rtc, sync, redraw, {
     "Hplus": Pin("PC7", Pin.IN, Pin.PULL_UP),
     "Hminus": Pin("PA9", Pin.IN, Pin.PULL_UP),
     "Mplus": Pin("PB8", Pin.IN, Pin.PULL_UP),
@@ -23,7 +23,7 @@ async def monitor():
     # seconds, offset follows the presses; holding a button repeats its
     # step (after 0.5 s, then every 0.25 s)
     while True:
-        await dirty.wait()
+        await redraw.wait()
         print("time:", rtc.datetime()[4:7], " offset:", sync.offset_min, "min")
 
 async def main():

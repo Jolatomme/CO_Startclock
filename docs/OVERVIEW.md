@@ -404,7 +404,7 @@ async def display_task():
 
 async def refresh_task():
     while True:
-        await dirty.wait()               # woken by every button step
+        await redraw.wait()               # woken by every button step
         show_time(rtc.datetime())
 
 async def sync_task():
