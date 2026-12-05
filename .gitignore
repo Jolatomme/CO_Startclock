@@ -1,5 +1,9 @@
 # File exclusion
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Generic backup files
 *~
 \#*
