@@ -234,7 +234,7 @@ Retained pins (summary, as wired on the shield PCB):
 | GPIO CS | PA8 | CS of the MAX7219 chain (J1) |
 | EXTI | PB5 | DCF77 receiver signal, DCF_IN (J5) |
 | GPIO buzzer | PB0 | Sound_IN: buzzer input of the LM386 (not yet used by the firmware) |
-| GPIO buttons | PC7, PA9, PB8, PB6, PB9 | H+, H-, M+, M-, RST-sec buttons, active low (not yet used by the firmware) |
+| GPIO buttons | PC7, PA9, PB8, PB6, PB9 | H+, H-, M+, M-, RST-sec buttons, active low: manual setting and race offset (see section 7) |
 | GPIO aux output | PB10 | Open-collector switch through Q2 and jumper JP2 (J3, not yet used) |
 | ADC (battery) | PC1 | Divider bridge on breadboard builds only; PA2/PA3 forbidden (REPL UART2) |
 | LSE | PC14/PC15 | 32 768 Hz crystal |
@@ -274,6 +274,18 @@ Proposed modules:
    switching the matrices off. The shield PCB carries no divider, so
    `clock.py` then runs the supervision task in garbage-collection-only mode
    (`BATTERY_PIN = None`).
+5. `buttons.py`: the five operator buttons of the shield. H+ / H- and
+   M+ / M- move the displayed time by one hour / one minute, RST-sec
+   zeroes the seconds (the final alignment step of a manual setting).
+   While the DCF77 signal is received, the adjustment is kept as an
+   offset from the official time and re-applied at every frame: a race
+   offset — the runners are called at the gate a few minutes before
+   their official start time — therefore survives the minute-by-minute
+   resynchronization. Without reception the buttons simply set the
+   clock, and the next valid frame restores the official time plus the
+   accumulated offset. The buttons are wired active low (pulled-up
+   inputs) and debounced by polling at 20 Hz; each press steps once, no
+   auto-repeat on hold.
 
 Typical use of the dsiggi module:
 
@@ -360,8 +372,9 @@ the available heap shrinks to a fraction of that. The following rules apply:
 4. Low refresh rate: 4 to 8 display updates per second are enough, leaving
    the processor dormant almost all of the time.
 
-Asynchronous task architecture (`asyncio` built into MicroPython): three
-cooperative coroutines are enough, DCF77 decoding remaining interrupt-driven.
+Asynchronous task architecture (`asyncio` built into MicroPython): four
+cooperative coroutines are enough (display, battery, buttons,
+synchronization), DCF77 decoding remaining interrupt-driven.
 
 ```python
 import asyncio, gc
@@ -390,16 +403,22 @@ async def battery_task():
         monitor_battery()                # thresholds 10.8 V / 10.5 V
         await asyncio.sleep(60)
 
+async def buttons_task():
+    while True:
+        poll_buttons()                  # debounced manual setting / offset
+        await asyncio.sleep_ms(50)
+
 async def main():
     asyncio.create_task(display_task())
     asyncio.create_task(battery_task())
+    asyncio.create_task(buttons_task())
     await sync_task()
 
 gc.collect()
 asyncio.run(main())
 ```
 
-The memory overhead of `asyncio` is of the order of a few kilobytes for three
+The memory overhead of `asyncio` is of the order of a few kilobytes for four
 tasks: acceptable on this board provided the modules are frozen. If the heap
 becomes critical, the fallback is a classic super-loop (`while True` with
 `time.sleep_ms`), the DCF77 interrupt remaining the only event mechanism.
@@ -430,8 +449,9 @@ stateDiagram-v2
   filter on its supply.
 - MicroPython: the official board configuration already uses the LSE for
   the RTC; respect the reserved pins (PA2/PA3 for the REPL UART2) and the
-  project pins (PB13, PB15, PA8, PB5 on the shield PCB; PC1 on breadboard
-  builds fitted with the divider).
+  project pins (PB13, PB15, PA8, PB5 and the button pins PC7, PA9, PB8,
+  PB6, PB9 on the shield PCB; PC1 on breadboard builds fitted with the
+  divider).
 - MAX7219 VIH: at 5 V the MAX7219 specifies a VIH of 3.5 V, above the 3.3 V
   drive of the STM32; the series diode (≈ 4.3 V rail) restores the margin on
   breadboard builds. The shield PCB feeds the chain at 5 V directly —

@@ -1,11 +1,13 @@
 """DCF77 start clock on a Nucleo STM32L152RE — entry point.
 
-asyncio tasks: display (4 Hz), battery supervision (1/min), DCF77
-synchronization (woken by interrupt). Modules frozen into the firmware.
+asyncio tasks: display (4 Hz), battery supervision (1/min), buttons
+(20 Hz polling), DCF77 synchronization (woken by interrupt). Modules
+frozen into the firmware.
 
 Pin assignment imposed by the StartClock shield PCB (extracted from the
 KiCad netlist, see docs/OVERVIEW.md): MAX7219 chain on SPI2
-(SCK PB13, MOSI PB15), CS on PA8, DCF77 receiver signal on PB5.
+(SCK PB13, MOSI PB15), CS on PA8, DCF77 receiver signal on PB5, buttons
+on PC7, PA9, PB8, PB6, PB9.
 """
 
 import asyncio
@@ -14,6 +16,7 @@ from machine import Pin, SPI, RTC
 
 from display import Display
 from battery import Battery, ALERT_THRESHOLD, CUTOFF_THRESHOLD
+from buttons import Buttons
 from dcf77_sync import Synchronizer
 
 # Brightness caps: the 8-matrix chain doubles the LED current of the
@@ -65,12 +68,21 @@ def start():
     disp = Display(spi, Pin("PA8", Pin.OUT, value=1))
     rtc = RTC()
     sync = Synchronizer(Pin("PB5"))                # DCF_IN, as wired on the PCB
+    # Buttons to ground, as wired on the PCB: pulled-up inputs, active low
+    buttons = Buttons(rtc, sync, {
+        "Hplus": Pin("PC7", Pin.IN, Pin.PULL_UP),
+        "Hminus": Pin("PA9", Pin.IN, Pin.PULL_UP),
+        "Mplus": Pin("PB8", Pin.IN, Pin.PULL_UP),
+        "Mminus": Pin("PB6", Pin.IN, Pin.PULL_UP),
+        "RSTsec": Pin("PB9", Pin.IN, Pin.PULL_UP),
+    })
     bat = Battery(BATTERY_PIN) if BATTERY_PIN else None
     state = {"display_off": False, "cutoff": False, "v_bat": 12.0}
 
     async def main():
         asyncio.create_task(display_task(disp, rtc, sync, state))
         asyncio.create_task(battery_task(bat, state))
+        asyncio.create_task(buttons.run())
         await sync.run(rtc)
 
     asyncio.run(main())

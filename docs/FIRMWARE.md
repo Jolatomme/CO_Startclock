@@ -14,12 +14,14 @@ CO_Startclock/
 │   ├── dcf77_sync.py        # dsiggi module → RTC bridge
 │   ├── display.py           # 5x7 fonts, HH:MM:SS on the 8-matrix chain
 │   ├── battery.py           # 12 V measurement and deep-discharge protection
+│   ├── buttons.py           # operator buttons: manual setting, race offset
 │   ├── max7219.py           # mcauser library (downloaded, unmodified)
 │   ├── dcf77.py             # dsiggi library (downloaded, unmodified)
 │   ├── main.py              # 3 lines, copied to the board filesystem
 │   ├── test_display.py      # bench test scripts
 │   ├── test_dcf77.py
-│   └── test_battery.py
+│   ├── test_battery.py
+│   └── test_buttons.py
 ├── hardware/StartClock/   # KiCad shield PCB for the Nucleo-64
 ├── docs/                  # project documentation
 └── Fritzing/              # breadboard alternative
@@ -49,9 +51,9 @@ Extracted from the KiCad netlist of `hardware/StartClock/`:
 | DCF77 signal | PB5 | `Pin("PB5")` | J5 (DCF_IN) |
 | DCF77 power | +12 V | — | J5 |
 | Buzzer input (LM386) | PB0 | `Pin("PB0")` | not yet used |
-| Buttons H+ / H- | PC7 / PA9 | active low | not yet used |
-| Buttons M+ / M- | PB8 / PB6 | active low | not yet used |
-| Button RST sec | PB9 | active low | not yet used |
+| Buttons H+ / H- | PC7 / PA9 | active low | manual setting, race offset |
+| Buttons M+ / M- | PB8 / PB6 | active low | manual setting, race offset |
+| Button RST sec | PB9 | active low | zeroes the seconds |
 | Aux open-collector output | PB10 (via Q2, jumper JP2) | not yet used | J3 |
 | Battery divider (breadboard builds only) | PC1 | `Pin("PC1")` | — |
 
@@ -64,6 +66,7 @@ DCF_SIGNAL (activity-LED option through JP1/Q1), +12 V and GND only.
 include("$(MPY_DIR)/ports/stm32/boards/manifest.py")
 
 module("battery.py")
+module("buttons.py")
 module("clock.py")
 module("dcf77.py")
 module("dcf77_sync.py")
@@ -171,14 +174,29 @@ in garbage-collection-only mode (`BATTERY_PIN = None`).
 ```python
 """Bridge between the micropython-dcf77 module (dsiggi) and the internal RTC.
 
-The dsiggi module installs the interrupt on both edges of PA0 by itself and
-measures pulses with a hardware timer; this layer merely wakes the asyncio
-task on every valid frame.
+The dsiggi module installs the interrupt on both edges of the receiver
+pin by itself and measures pulses with a hardware timer; this layer
+merely wakes the asyncio task on every valid frame and writes the
+official time, plus the operator offset if the buttons moved the clock
+while synchronized.
 """
 
 import asyncio
 import time
 import dcf77 as drv
+
+
+def shift_minutes(dt, minutes):
+    """Return an rtc.datetime() tuple shifted by whole minutes.
+
+    Only the hour and minute fields move, wrapping around the 24 h day;
+    the date fields are carried over untouched — the date is never
+    displayed and every DCF77 frame restores it anyway.
+    """
+    year, month, day, weekday, hour, minute, second, subsecond = dt
+    total = (hour * 60 + minute + minutes) % (24 * 60)
+    return (year, month, day, weekday, total // 60, total % 60,
+            second, subsecond)
 
 class Synchronizer:
     def __init__(self, pin_tco):
@@ -189,6 +207,7 @@ class Synchronizer:
         self.dcf.start()
         self.flag = asyncio.ThreadSafeFlag()
         self.last = 0                      # epoch of the last accepted frame
+        self.offset_min = 0                # operator offset, set by the buttons
         self.dcf.irq(
             (self.dcf.IRQ_MINUTE, self.dcf.IRQ_HOUR, self.dcf.IRQ_DAY,
              self.dcf.IRQ_MONTH, self.dcf.IRQ_YEAR, self.dcf.IRQ_DST),
@@ -208,10 +227,76 @@ class Synchronizer:
             # get_datetime returns 999 in undecoded fields
             if dt and all(v != 999 for v in dt):
                 try:
-                    rtc.datetime(dt)       # minute-by-minute resynchronization
+                    # official time + operator offset: the buttons keep
+                    # working as a race offset while reception is alive
+                    rtc.datetime(shift_minutes(dt, self.offset_min))
                     self.last = time.time()
                 except ValueError:
                     pass                   # inconsistent tuple: frame ignored
+```
+
+## 5 bis. buttons.py
+
+```python
+"""Operator buttons of the shield: manual setting and race offset.
+
+H+ / H- move the displayed time by one hour, M+ / M- by one minute, and
+RST-sec zeroes the seconds — the final alignment step of a manual
+setting. While the DCF77 signal is received, the adjustment is kept as
+an offset from the official time and re-applied to every frame, so a
+race offset (the runners are called at the gate a few minutes before
+their official start time) survives the minute-by-minute
+resynchronization. Without reception the buttons simply set the clock,
+and the next valid frame restores the official time plus the accumulated
+offset.
+
+The shield wires each button between its GPIO and ground, so the pins
+are pulled up and a press reads low.
+"""
+
+import asyncio
+
+from dcf77_sync import shift_minutes
+
+POLL_MS = 50          # poll period; also the debounce granularity
+STABLE_RELEASED = 2   # polls a button must read high before a new press
+
+STEPS = {"Hplus": 60, "Hminus": -60, "Mplus": 1, "Mminus": -1}
+
+class Buttons:
+    def __init__(self, rtc, sync, pins):
+        # pins: button name (as on the schematic) -> pulled-up input Pin
+        self.rtc = rtc
+        self.sync = sync
+        self.names = tuple(pins)
+        self.pins = [pins[name] for name in self.names]
+        self.stable = [STABLE_RELEASED] * len(self.pins)
+
+    def _press(self, i):
+        name = self.names[i]
+        if name == "RSTsec":
+            dt = list(self.rtc.datetime())
+            dt[6] = 0                            # seconds
+            dt[7] = 0                            # subseconds
+            self.rtc.datetime(tuple(dt))
+        else:
+            step = STEPS[name]
+            self.rtc.datetime(shift_minutes(self.rtc.datetime(), step))
+            self.sync.offset_min += step         # kept across resynchronizations
+
+    async def run(self):
+        # Debounce by polling: a press registers only after the button has
+        # read high for STABLE_RELEASED consecutive polls; each press steps
+        # the time once (no auto-repeat on hold).
+        while True:
+            for i in range(len(self.pins)):
+                if self.pins[i].value() == 0:
+                    if self.stable[i] >= STABLE_RELEASED:
+                        self._press(i)
+                    self.stable[i] = 0
+                elif self.stable[i] < STABLE_RELEASED:
+                    self.stable[i] += 1
+            await asyncio.sleep_ms(POLL_MS)
 ```
 
 ## 6. clock.py
@@ -219,12 +304,14 @@ class Synchronizer:
 ```python
 """DCF77 start clock on a Nucleo STM32L152RE — entry point.
 
-asyncio tasks: display (4 Hz), battery supervision (1/min), DCF77
-synchronization (woken by interrupt). Modules frozen into the firmware.
+asyncio tasks: display (4 Hz), battery supervision (1/min), buttons
+(20 Hz polling), DCF77 synchronization (woken by interrupt). Modules
+frozen into the firmware.
 
 Pin assignment imposed by the StartClock shield PCB (extracted from the
 KiCad netlist, see docs/OVERVIEW.md): MAX7219 chain on SPI2
-(SCK PB13, MOSI PB15), CS on PA8, DCF77 receiver signal on PB5.
+(SCK PB13, MOSI PB15), CS on PA8, DCF77 receiver signal on PB5, buttons
+on PC7, PA9, PB8, PB6, PB9.
 """
 
 import asyncio
@@ -233,6 +320,7 @@ from machine import Pin, SPI, RTC
 
 from display import Display
 from battery import Battery, ALERT_THRESHOLD, CUTOFF_THRESHOLD
+from buttons import Buttons
 from dcf77_sync import Synchronizer
 
 # Brightness caps: the 8-matrix chain doubles the LED current of the
@@ -284,12 +372,21 @@ def start():
     disp = Display(spi, Pin("PA8", Pin.OUT, value=1))
     rtc = RTC()
     sync = Synchronizer(Pin("PB5"))                # DCF_IN, as wired on the PCB
+    # Buttons to ground, as wired on the PCB: pulled-up inputs, active low
+    buttons = Buttons(rtc, sync, {
+        "Hplus": Pin("PC7", Pin.IN, Pin.PULL_UP),
+        "Hminus": Pin("PA9", Pin.IN, Pin.PULL_UP),
+        "Mplus": Pin("PB8", Pin.IN, Pin.PULL_UP),
+        "Mminus": Pin("PB6", Pin.IN, Pin.PULL_UP),
+        "RSTsec": Pin("PB9", Pin.IN, Pin.PULL_UP),
+    })
     bat = Battery(BATTERY_PIN) if BATTERY_PIN else None
     state = {"display_off": False, "cutoff": False, "v_bat": 12.0}
 
     async def main():
         asyncio.create_task(display_task(disp, rtc, sync, state))
         asyncio.create_task(battery_task(bat, state))
+        asyncio.create_task(buttons.run())
         await sync.run(rtc)
 
     asyncio.run(main())
@@ -345,6 +442,46 @@ from battery import Battery
 # Battery divider (breadboard builds; not fitted on the shield PCB)
 b = Battery(Pin("PC1"))
 print("V_bat =", round(b.voltage(), 2), "V")   # compare with a voltmeter
+```
+
+`test_buttons.py` (press the buttons and watch the printed time; the DCF77
+synchronizer is stubbed out, so the presses move the RTC directly):
+
+```python
+import asyncio
+from machine import Pin, RTC
+from buttons import Buttons
+
+class SyncStub:
+    """Stands in for the Synchronizer: no DCF77, just the offset."""
+    offset_min = 0
+
+rtc = RTC()
+sync = SyncStub()
+buttons = Buttons(rtc, sync, {
+    "Hplus": Pin("PC7", Pin.IN, Pin.PULL_UP),
+    "Hminus": Pin("PA9", Pin.IN, Pin.PULL_UP),
+    "Mplus": Pin("PB8", Pin.IN, Pin.PULL_UP),
+    "Mminus": Pin("PB6", Pin.IN, Pin.PULL_UP),
+    "RSTsec": Pin("PB9", Pin.IN, Pin.PULL_UP),
+})
+
+async def monitor():
+    # expected: H+ / H- step the hour, M+ / M- step the minute,
+    # RST-sec zeroes the seconds, offset follows the presses
+    prev = None
+    while True:
+        now = rtc.datetime()[4:7]
+        if now != prev:
+            print("time:", now, " offset:", sync.offset_min, "min")
+            prev = now
+        await asyncio.sleep_ms(100)
+
+async def main():
+    asyncio.create_task(buttons.run())
+    await monitor()
+
+asyncio.run(main())
 ```
 
 ## 9. Building the firmware with frozen modules
@@ -453,8 +590,12 @@ Pin conflicts found in the official configuration, to be respected:
    series diode on breadboard builds): `test_display.py`.
 3. Battery measurement, on builds fitted with the divider:
    `test_battery.py`, compare with a voltmeter, adjust `GAIN` if needed.
-4. DCF77 receiver fed through its RC filter, away from the LEDs:
-   `test_dcf77.py` until valid frames are obtained over several minutes.
-5. Copy `main.py`, final power from the 12 V battery, check the heating of
+4. Button check: `test_buttons.py` — each H+ / H- press steps the hour,
+   each M+ / M- press steps the minute, RST-sec zeroes the seconds.
+5. DCF77 receiver fed through its RC filter, away from the LEDs:
+   `test_dcf77.py` until valid frames are obtained over several minutes;
+   then check that button presses while receiving are kept as an offset
+   (the display stays at official time + offset).
+6. Copy `main.py`, final power from the 12 V battery, check the heating of
    the regulator (7805 / LM78M05) by touch after one hour.
-6. Track `gc.mem_free()` and the drift over 48 h before closing the case.
+7. Track `gc.mem_free()` and the drift over 48 h before closing the case.
