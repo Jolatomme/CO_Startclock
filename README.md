@@ -2,88 +2,79 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Equity in sport is a key point during competition. In orienteering, equity is not guaranteed — start time differs per category and per racer. The start clock has no synchronization with the finish clock (managed by the punching system). Two unsynchronized clocks will drift and introduce uncertainty in effective race time. This project solves that problem by keeping the start clock synchronized to the absolute time delivered by the DCF77 signal.
+Equity in sport is really a key point during a competition. In orienteering
+competition, equity is not guaranteed. Start time is different for every
+category and for every racer in the category. The race start for a competitor
+is managed through a start clock, which has no synchronization with the race
+finish clock, managed by a punching system. As we all know, two clocks which
+are not synchronized will deviate from each other and will introduce
+uncertainty on the effective race time. This project tries to correct this
+problem by keeping the start clock on the absolute time delivered by the
+DCF77 signal.
 
-More details on the [project Wiki](https://github.com/Jolatomme/CO_Startclock/wiki).
+More theoretical details on the project
+[Wiki](https://github.com/Jolatomme/CO_Startclock/wiki)
 
 ## Features
 
-- Synchronizes to DCF77 time signal (German longwave, 77.5 kHz)
-- Falls back to internal RTC when DCF77 signal is unavailable
-- Real-time display on MAX7219 LED dot matrix (64x8)
-- Automatic DST (summer/winter time) handling
-- Built on MicroPython for rapid prototyping
+- Synchronizes to the DCF77 time signal (Mainflingen longwave transmitter,
+  77.5 kHz), with the RTC resynchronized at every valid minute frame
+- Falls back to the internal RTC (32 768 kHz LSE crystal) when the DCF77
+  signal is unavailable; the colon blinks to report the signal loss
+- Time display on 4 to 6 MAX7219 8x8 LED dot-matrix modules (HH:MM, or
+  HH:MM:SS with 6 modules)
+- Automatic summer/winter changeover, taken from the CEST flag of the frame
+- Battery supervision: night dimming, low-battery dimming, deep-discharge
+  protection
+- Built on MicroPython, with the application frozen into a trimmed firmware
+  build
 
-## Hardware Requirements
+## Repository layout
 
-| Component | Description |
+| Path | Content |
 |---|---|
-| Microcontroller | STM32 Nucleo-64 board (see [supported boards](https://github.com/Jolatomme/CO_Startclock/wiki#micro-controller-platform)) |
-| DCF77 receiver | Standard DCF77 module with antenna (e.g., DCF77-1, Hama, etc.) |
-| Display | MAX7219-based 8x8 LED dot matrix, 8 modules chained (64x8) |
-| Power | USB or external 5V supply |
+| `docs/` | Project documentation: [system overview](docs/OVERVIEW.md), [firmware guide](docs/FIRMWARE.md), original French design study (`horloge_DCF77.pdf`) |
+| `firmware/` | MicroPython application: DCF77 decoding, MAX7219 display, battery supervision, asyncio tasks |
+| `hardware/StartClock/` | KiCad project of the shield PCB that plugs onto the Nucleo-64 |
+| `Fritzing/` | Breadboard alternative for makers who prefer not to manufacture the PCB |
 
-## Pin Connections
+## Hardware
 
-| Nucleo Pin | Connection |
-|---|---|
-| D4 | DCF77 receiver TCO (time signal output) |
-| D7 | MAX7219 CS (chip select) |
-| SPI2 SCK | MAX7219 CLK |
-| SPI2 MOSI | MAX7219 DIN |
-| 3.3V / 5V | DCF77 receiver VCC |
-| GND | Common ground |
+The clock is built around a **Nucleo-64 STM32L152RE** (internal RTC on a
+32 768 Hz LSE crystal), a **DCF77 receiver module** and **4 to 6 MAX7219
+8x8 LED matrices**, powered from a 12 V battery through a 7805 linear
+regulator (chosen for total radio silence near the 77.5 kHz receiver).
 
-## Getting Started
+Two realizations are available:
 
-### 1. Install MicroPython
+- **Shield PCB** (`hardware/StartClock/`): a KiCad-designed board that plugs
+  directly onto the Nucleo-64 Morpho connector.
+- **Breadboard** (`Fritzing/`): a single-sided solderless build of the same
+  schematic.
 
-Download the latest MicroPython firmware for your board from [micropython.org](https://micropython.org/download/) and flash it using the STM32 Cube Programmer or DFU mode.
+![Breadboard realization](Fritzing/CO_Clock_bb.png)
 
-### 2. Upload the firmware
+## Firmware
 
-```bash
-# Using ampy
-ampy --port COM3 put boot.py
-ampy --port COM3 put main.py
-ampy --port COM3 put dcf77.py
-ampy --port COM3 put max7219.py
+The application is written in MicroPython and follows a two-step strategy
+detailed in the [firmware guide](docs/FIRMWARE.md):
 
-# Or using rshell
-rshell -p COM3 cp *.py /pyboard/
-```
+1. the application modules are **frozen** into the firmware image
+   (`firmware/manifest.py`), so their code lives in flash and does not
+   consume the limited heap RAM of the STM32L152RE;
+2. the MicroPython kernel itself is **stripped down** (btree, ssl, re, json,
+   … removed) in a dedicated board variant, to save flash and RAM.
 
-### 3. Wire the components
+The DCF77 signal is decoded in interrupts and resynchronizes the RTC at
+every valid minute frame, so the displayed time can never drift from the
+absolute time.
 
-Refer to the [Fritzing layout](Fritzing/CO_Clock.fzz) or the [KiCad schematics](StartClock/StartClock.kicad_sch) for detailed wiring.
+## Documentation
 
-### 4. Power on
-
-The clock will synchronize with DCF77 and display the current time. The onboard LED blinks once per second and stays on during the last 10 seconds of each minute.
-
-## Project Structure
-
-```
-├── nucleo_flash/          # MicroPython firmware
-│   ├── boot.py            # Boot configuration
-│   ├── main.py            # Main application (async RTC + display)
-│   ├── dcf77.py           # DCF77 signal decoder
-│   ├── max7219.py         # MAX7219 LED matrix driver
-│   └── ds18x20.py         # DS18X20 temperature sensor driver
-├── StartClock/            # KiCad hardware design
-│   ├── StartClock.kicad_sch   # Schematic
-│   ├── StartClock.kicad_pcb   # PCB layout
-│   └── StartClock.kicad_pro   # Project file
-├── Fritzing/              # Breadboard layout
-│   └── CO_Clock.fzz
-├── Img/                   # Images
-├── README.md
-└── LICENSE                # MIT
-```
-
-## Project example on a single-sided stripboard
-
-![Realization](Img/CO_Clock_bb.png)
+- [docs/OVERVIEW.md](docs/OVERVIEW.md) — architecture, bill of materials,
+  power budget, DCF77 decoding strategy, display wiring, memory constraints.
+- [docs/FIRMWARE.md](docs/FIRMWARE.md) — building the firmware with frozen
+  modules, trimming the kernel, flashing, commissioning procedure.
 
 ## License
 

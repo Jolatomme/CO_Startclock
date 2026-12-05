@@ -1,0 +1,407 @@
+# MicroPython firmware for the DCF77 clock
+
+Complete project for the Nucleo STM32L152RE: official MicroPython firmware,
+application modules frozen into the firmware, third-party libraries (dcf77 by
+dsiggi, max7219 by mcauser), asyncio architecture.
+
+## 1. Project tree
+
+```text
+CO_Startclock/
+├── firmware/             # MicroPython application (this document)
+│   ├── manifest.py          # list of modules frozen into the firmware
+│   ├── clock.py             # entry point, asyncio tasks
+│   ├── dcf77_sync.py        # dsiggi module → RTC bridge
+│   ├── display.py           # 5x7 fonts and HH:MM rendering on the MAX7219s
+│   ├── battery.py           # 12 V measurement and deep-discharge protection
+│   ├── max7219.py           # mcauser library (downloaded, unmodified)
+│   ├── dcf77.py             # dsiggi library (downloaded, unmodified)
+│   ├── main.py              # 3 lines, copied to the board filesystem
+│   ├── test_display.py      # bench test scripts
+│   ├── test_dcf77.py
+│   └── test_battery.py
+├── hardware/StartClock/   # KiCad shield PCB for the Nucleo-64
+├── docs/                  # project documentation
+└── Fritzing/              # breadboard alternative
+```
+
+Fetching the two third-party libraries, unmodified, from the `firmware/`
+directory:
+
+```bash
+# Display library (mcauser, MIT)
+curl -o max7219.py https://raw.githubusercontent.com/mcauser/micropython-max7219/master/max7219.py
+
+# DCF77 library (dsiggi; original repository on GitHub, maintained on Codeberg)
+curl -o dcf77.py https://raw.githubusercontent.com/dsiggi/micropython-dcf77/main/dcf77.py
+```
+
+## 2. manifest.py
+
+```python
+include("$(MPY_DIR)/ports/stm32/boards/manifest.py")
+
+module("battery.py")
+module("clock.py")
+module("dcf77.py")
+module("dcf77_sync.py")
+module("display.py")
+module("max7219.py")
+```
+
+Freezing places the code of these modules in flash: importing them no longer
+consumes heap RAM.
+
+## 3. display.py
+
+```python
+"""HH:MM display on four MAX7219 8x8 modules, 5x7 digits."""
+
+import max7219
+
+# 5x7 digits, column-encoded, bit 0 = top row
+FONT = (
+    (0x3E, 0x51, 0x49, 0x45, 0x3E),   # 0
+    (0x00, 0x42, 0x7F, 0x40, 0x00),   # 1
+    (0x42, 0x61, 0x51, 0x49, 0x46),   # 2
+    (0x21, 0x41, 0x45, 0x4B, 0x31),   # 3
+    (0x18, 0x14, 0x12, 0x7F, 0x10),   # 4
+    (0x27, 0x45, 0x45, 0x45, 0x39),   # 5
+    (0x3C, 0x4A, 0x49, 0x49, 0x30),   # 6
+    (0x01, 0x71, 0x09, 0x05, 0x03),   # 7
+    (0x36, 0x49, 0x49, 0x49, 0x36),   # 8
+    (0x06, 0x49, 0x49, 0x29, 0x1E),   # 9
+)
+
+DIGIT_X = (0, 6, 16, 22)   # start column of the four digits
+COLON_X = 13               # column of the colon
+
+class Display:
+    def __init__(self, spi, cs, n_modules=4):
+        self.screen = max7219.Matrix8x8(spi, cs, n_modules)
+        self.spi = spi
+        self.cs = cs
+        self.n = n_modules
+
+    def brightness(self, level):
+        self.screen.brightness(level & 0x0F)
+
+    def shutdown(self, off):
+        # SHUTDOWN register of every module in the cascade
+        self.cs(0)
+        for _ in range(self.n):
+            self.spi.write(bytes((0x0C, 0x00 if off else 0x01)))
+        self.cs(1)
+
+    def _digit(self, value, x):
+        for i, column in enumerate(FONT[value]):
+            for y in range(7):
+                if column & (1 << y):
+                    self.screen.pixel(x + i, y, 1)
+
+    def show_time(self, h, m, colon=True):
+        e = self.screen
+        e.fill(0)
+        self._digit(h // 10, DIGIT_X[0])
+        self._digit(h % 10, DIGIT_X[1])
+        self._digit(m // 10, DIGIT_X[2])
+        self._digit(m % 10, DIGIT_X[3])
+        if colon:
+            e.pixel(COLON_X, 2, 1)
+            e.pixel(COLON_X, 5, 1)
+        e.show()
+```
+
+## 4. battery.py
+
+```python
+"""12 V battery voltage measurement and deep-discharge protection."""
+
+from machine import ADC
+
+# 100 kOhm (top) / 33 kOhm (bottom) divider, 3.3 V reference, 16-bit ADC
+GAIN = (100000 + 33000) / 33000 * 3.3 / 65535
+
+ALERT_THRESHOLD = 10.8   # matrices switched off
+CUTOFF_THRESHOLD = 10.5  # load cut-off (high-side MOSFET)
+
+class Battery:
+    def __init__(self, pin):
+        self.adc = ADC(pin)
+
+    def voltage(self):
+        # 16-read average to filter LED noise
+        return sum(self.adc.read_u16() for _ in range(16)) / 16 * GAIN
+```
+
+## 5. dcf77_sync.py
+
+```python
+"""Bridge between the micropython-dcf77 module (dsiggi) and the internal RTC.
+
+The dsiggi module installs the interrupt on both edges of PA0 by itself and
+measures pulses with a hardware timer; this layer merely wakes the asyncio
+task on every valid frame.
+"""
+
+import asyncio
+import time
+import dcf77 as drv
+
+class Synchronizer:
+    def __init__(self, pin_tco):
+        drv.dcf77.timer = 2                # hardware timer for pulse measurement
+        # Open-collector output pulled up to 3.3 V: adjust inverted=True on
+        # the bench if the level convention measured by test_dcf77.py asks for it
+        self.dcf = drv.dcf77(pin_tco)
+        self.dcf.start()
+        self.flag = asyncio.ThreadSafeFlag()
+        self.last = 0                      # epoch of the last accepted frame
+        self.dcf.irq(
+            (self.dcf.IRQ_MINUTE, self.dcf.IRQ_HOUR, self.dcf.IRQ_DAY,
+             self.dcf.IRQ_MONTH, self.dcf.IRQ_YEAR, self.dcf.IRQ_DST),
+            self._on_event)
+
+    def _on_event(self):
+        self.flag.set()                    # ISR: no allocation
+
+    @property
+    def signal_lost(self):
+        return time.time() - self.last > 3600
+
+    async def run(self, rtc):
+        while True:
+            await self.flag.wait()
+            dt = self.dcf.get_datetime()
+            # get_datetime returns 999 in undecoded fields
+            if dt and all(v != 999 for v in dt):
+                try:
+                    rtc.datetime(dt)       # minute-by-minute resynchronization
+                    self.last = time.time()
+                except ValueError:
+                    pass                   # inconsistent tuple: frame ignored
+```
+
+## 6. clock.py
+
+```python
+"""DCF77 clock on a Nucleo STM32L152RE — entry point.
+
+asyncio tasks: display (4 Hz), battery (1/min), DCF77 synchronization
+(woken by interrupt). Modules frozen into the firmware.
+"""
+
+import asyncio
+import gc
+from machine import Pin, SPI, RTC
+
+from display import Display
+from battery import Battery, ALERT_THRESHOLD, CUTOFF_THRESHOLD
+from dcf77_sync import Synchronizer
+
+DAY_BRIGHTNESS, NIGHT_BRIGHTNESS = 8, 2   # caps the 5 V rail current (7805)
+LOW_BATTERY_BRIGHTNESS = 4
+DIM_VOLTAGE = 11.3
+NIGHT_HOURS = (22, 23, 0, 1, 2, 3, 4, 5, 6)
+
+def brightness_level(hour, v_bat):
+    maxi = NIGHT_BRIGHTNESS if hour in NIGHT_HOURS else DAY_BRIGHTNESS
+    if v_bat < DIM_VOLTAGE:
+        maxi = min(maxi, LOW_BATTERY_BRIGHTNESS)
+    return maxi
+
+async def display_task(disp, rtc, sync, state):
+    while True:
+        _, _, _, _, h, mi, s, _ = rtc.datetime()
+        if not state["display_off"]:
+            disp.brightness(brightness_level(h, state["v_bat"]))
+            blink = sync.signal_lost and (s % 2)
+            disp.show_time(h, mi, colon=not blink)
+        await asyncio.sleep_ms(250)
+
+async def battery_task(bat, state):
+    while True:
+        state["v_bat"] = bat.voltage()
+        if state["v_bat"] < ALERT_THRESHOLD:
+            state["display_off"] = True    # off until restart
+        if state["v_bat"] < CUTOFF_THRESHOLD:
+            state["cutoff"] = True         # the high-side MOSFET opens
+        gc.collect()                      # memory hygiene: once per minute
+        await asyncio.sleep(60)
+
+def start():
+    spi = SPI(1, baudrate=1_000_000, polarity=0, phase=0,
+              sck=Pin("A5"), mosi=Pin("A7"))
+    disp = Display(spi, Pin("A4", Pin.OUT, value=1))
+    bat = Battery(Pin("C1"))   # NOT PA3: reserved by the REPL (UART2)
+    Pin("A1", Pin.OUT, value=0)           # PON: reception always active
+    rtc = RTC()
+    sync = Synchronizer(Pin("A0"))
+    state = {"display_off": False, "cutoff": False, "v_bat": 12.0}
+
+    async def main():
+        asyncio.create_task(display_task(disp, rtc, sync, state))
+        asyncio.create_task(battery_task(bat, state))
+        await sync.run(rtc)
+
+    asyncio.run(main())
+```
+
+## 7. main.py (copied to the board filesystem)
+
+```python
+import clock
+clock.start()
+```
+
+## 8. Bench test scripts (on the bench, in the REPL)
+
+`test_display.py`:
+
+```python
+from machine import Pin, SPI
+from display import Display
+
+spi = SPI(1, baudrate=1_000_000, polarity=0, phase=0,
+          sck=Pin("A5"), mosi=Pin("A7"))
+disp = Display(spi, Pin("A4", Pin.OUT, value=1))
+disp.show_time(12, 34)     # expected: 12:34 lit continuously
+```
+
+`test_dcf77.py` (let it run for several minutes, in a window away from
+disturbances):
+
+```python
+import asyncio
+from machine import Pin, RTC
+from dcf77_sync import Synchronizer
+
+rtc = RTC()
+sync = Synchronizer(Pin("A0"))
+
+async def monitor():
+    while True:
+        await sync.flag.wait()
+        print("frame received:", len(sync.dcf.get_LastSignal()), "bits")
+        print("tuple:", sync.dcf.get_datetime())
+
+asyncio.run(monitor())
+```
+
+`test_battery.py`:
+
+```python
+from machine import Pin
+from battery import Battery
+b = Battery(Pin("C1"))
+print("V_bat =", round(b.voltage(), 2), "V")   # compare with a voltmeter
+```
+
+## 9. Building the firmware with frozen modules
+
+```bash
+git clone --recurse-submodules https://github.com/micropython/micropython.git
+cd micropython
+make -C mpy-cross
+cd ports/stm32
+make BOARD=NUCLEO_L152RE \
+     FROZEN_MANIFEST=/absolute/path/to/CO_Startclock/firmware/manifest.py
+```
+
+Output: `build-NUCLEO_L152RE/firmware.hex` (or `firmware.bin`).
+
+## 9 bis. Trimming the firmware modules
+
+Recompiling allows the unused modules to be removed. The recommended
+procedure is to copy the board definition and then modify it, rather than
+editing the official sources:
+
+```bash
+cp -r ports/stm32/boards/NUCLEO_L152RE ports/stm32/boards/NUCLEO_L152RE_CLOCK
+```
+
+Rename in `mpconfigboard.mk` and `mpconfigboard.h` if needed, then build with
+`make BOARD=NUCLEO_L152RE_CLOCK`. Append at the end of `mpconfigboard.h`:
+
+```c
+// Modules removed for the DCF77 clock
+#define MICROPY_PY_BTREE        (0)   // embedded database
+#define MICROPY_PY_USSL         (0)   // TLS, no network on this board
+#define MICROPY_SSL_MBEDTLS     (0)
+#define MICROPY_PY_URE          (0)   // regular expressions
+#define MICROPY_PY_UJSON        (0)
+#define MICROPY_PY_UHASHLIB     (0)
+#define MICROPY_PY_UCRYPTOLIB   (0)
+#define MICROPY_PY_UZLIB        (0)
+#define MICROPY_PY_USELECT      (0)
+// Hardware peripherals unused by this project
+#define MICROPY_HW_ENABLE_SERVO (0)
+#define MICROPY_HW_ENABLE_DAC   (0)
+```
+
+Never disable: `MICROPY_PY_FRAMEBUF` (max7219 driver), `MICROPY_PY_UASYNCIO`,
+`MICROPY_PY_UTIMEQ` (used by asyncio), `MICROPY_PY_MACHINE`, nor the
+filesystem. Threads are already disabled by default on this board (no
+`MICROPY_PY_THREAD` in `mpconfigboard.mk`).
+
+Nature of the gain, to keep in mind: these cuts free mostly flash (several
+tens of kilobytes out of a comfortable 512 KB) and little RAM; the RAM gain
+comes first from freezing the modules and from the absence of allocations in
+the ISRs. Measure before/after with the size of `firmware.bin` and
+`gc.mem_free()`.
+
+## 10. Flashing
+
+- With STM32CubeProgrammer: connect the embedded ST-LINK (USB cable on the
+  ST-LINK port of the Nucleo), open `firmware.hex`, Download, Verify.
+- With st-flash on Linux:
+
+```bash
+st-flash --format ihex write build-NUCLEO_L152RE/firmware.hex
+# or: st-flash write build-NUCLEO_L152RE/firmware.bin 0x08000000
+```
+
+Then copy `main.py` to the board:
+
+```bash
+mpremote cp firmware/main.py :
+```
+
+Caution: during development, power from USB and disconnect the 5 V rail of
+the 7805; never connect both at the same time.
+
+## 11. REPL checks after flashing
+
+```python
+import gc
+gc.mem_free()        # record the value; to be watched after 24 h
+import clock         # must import without a MemoryError
+clock.start()
+```
+
+LSE: the official configuration of the NUCLEO_L152RE board already defines
+`MICROPY_HW_RTC_USE_LSE (1)` and states that the 32 kHz crystal is fitted:
+the standard firmware therefore uses the LSE without any modification. A
+simple 24 h drift test (read `rtc.datetime()`, leave the board without DCF77
+reception, read again) confirms it.
+
+Pin conflicts found in the official configuration, to be respected:
+
+- PA2 and PA3 are reserved by the REPL on UART2 (ST-LINK port): no project
+  pin must use them, hence the divider bridge on PC1;
+- PA5 carries the green LD2 LED in addition to SPI1_SCK: the LED will
+  flicker with the SPI clock, with no electrical consequence;
+- PA4 is the default NSS of SPI3: no effect since SPI3 is not initialized.
+
+## 12. Commissioning (recommended order)
+
+1. Flash the firmware, check the REPL and `gc.mem_free()`.
+2. Display test alone (matrices fed at ≈ 4.3 V through the series diode):
+   `test_display.py`.
+3. Battery measurement: `test_battery.py`, compare with a voltmeter, adjust
+   `GAIN` if needed.
+4. DCF77 receiver fed through its RC filter, away from the LEDs:
+   `test_dcf77.py` until valid frames are obtained over several minutes.
+5. Copy `main.py`, final power from the 12 V battery, check the heating of
+   the 7805 by touch after one hour.
+6. Track `gc.mem_free()` and the drift over 48 h before closing the case.

@@ -17,6 +17,9 @@ fp-info-cache
 *.kicad_pcb-bak
 *.sch-bak
 
+# KiCad backup directory (at any depth)
+StartClock-backups/
+
 # KiCad generated files
 *.erc
 *.net
@@ -29,6 +32,3 @@ fp-info-cache
 # Autorouter files (exported from Pcbnew)
 *.dsn
 *.ses
-
-# KiCad backup directory
-StartClock/StartClock-backups/
