@@ -504,14 +504,15 @@ asyncio.run(main())
 ```bash
 git clone --recurse-submodules https://github.com/micropython/micropython.git
 cd micropython
-make -C mpy-cross CFLAGS_EXTRA="-Wno-error=unterminated-string-initialization"
+make -C mpy-cross
 cd ports/stm32
 make BOARD=NUCLEO_L152RE \
-     CFLAGS_EXTRA="-Wno-error=unterminated-string-initialization" \
      FROZEN_MANIFEST=/absolute/path/to/CO_Startclock/firmware/manifest.py
 ```
 
-(`CFLAGS_EXTRA` is only needed with GCC 14 and newer, see section 9 bis.)
+(With MicroPython 1.22 or older sources and GCC 14 or newer, add
+`CFLAGS_EXTRA="-Wno-error=unterminated-string-initialization"` to both
+make invocations — fixed upstream by 1.29, verified with GCC 16.2.)
 
 Output: `build-NUCLEO_L152RE/firmware.hex` (or `firmware.bin`).
 
@@ -542,10 +543,14 @@ names `USSL`, `URE`, `UJSON`, `UHASHLIB`, `UCRYPTOLIB`, `UZLIB`,
 #define MICROPY_PY_CRYPTOLIB    (0)
 #define MICROPY_PY_ZLIB         (0)
 #define MICROPY_PY_SELECT       (0)
-// Hardware peripherals unused by this project
-#define MICROPY_HW_ENABLE_SERVO (0)
-#define MICROPY_HW_ENABLE_DAC   (0)
 ```
+
+`MICROPY_HW_ENABLE_SERVO` and `MICROPY_HW_ENABLE_DAC` are already
+defined near the top of the copied `mpconfigboard.h`: change their
+existing `(1)` to `(0)` there — appending a second `#define` is a
+redefinition compile error. The trimmed build outputs
+`build-NUCLEO_L152RE_CLOCK/firmware.hex`; flash it like the standard one
+(section 10).
 
 Never disable: `MICROPY_PY_FRAMEBUF` (max7219 driver), `MICROPY_PY_ASYNCIO`
 (which also provides the `utimeq` heap used by asyncio since 1.22),
@@ -558,25 +563,26 @@ with `-Werror=unterminated-string-initialization`. Add
 `CFLAGS_EXTRA="-Wno-error=unterminated-string-initialization"` to both
 the `mpy-cross` and the `make BOARD=...` invocations.
 
-Measured on the CO_Startclock application with MicroPython 1.22.2 (the
-trim frees flash, not RAM — the RAM gain comes from freezing the modules
-and from the absence of allocations in the ISRs):
+Measured with MicroPython v1.29.0, GCC 16.2 and the frozen CO_Startclock
+application (8.2 KB of bytecode) — full end-to-end builds; the trim
+indeed frees flash, not RAM (the RAM gain comes from freezing the
+modules and from the absence of allocations in the ISRs):
 
-| Firmware | `firmware.bin` (512 KB flash) | Statics `.data`+`.bss` (80 KB SRAM) |
+| Firmware (application frozen in both) | `firmware.bin` (512 KB flash) | Statics `.data`+`.bss` (80 KB SRAM) |
 |---|---|---|
-| Standard NUCLEO_L152RE, default board manifest | 299,956 B (58 %) | 2,764 B |
-| + CO_Startclock application frozen (8,218 B bytecode, `mpy-cross -O2`) | ≈ 308 KB (60 %) | unchanged |
-| Trimmed NUCLEO_L152RE_CLOCK | saves several tens of KB of flash | unchanged |
+| Standard NUCLEO_L152RE | 312,224 B (59.6 %) | 2,464 B |
+| Trimmed NUCLEO_L152RE_CLOCK | 301,540 B (57.5 %, −10.7 KB) | 2,352 B |
 
 The RAM is split by the linker script (`stm32l152xe.ld`): statics
-2.8 KB + Python heap 60.8 KB (`_ebss` to `_sstack`) + main stack 16 KB
-+ filesystem cache 0.5 KB = the 80 KB of the STM32L152RE. The
+≈ 2.5 KB + Python heap ≈ 61 KB (`_ebss` to `_sstack`) + main stack
+16 KB + filesystem cache 0.5 KB = the 80 KB of the STM32L152RE. The
 application's runtime footprint — FONT tuples, the 64-byte display
 buffer, the four asyncio tasks, the button and synchronizer objects —
-is a few kilobytes, so `gc.mem_free()` stays in the 55 KB range while
+is a few kilobytes, so `gc.mem_free()` stays in the high-50s KB while
 the clock runs; confirm it during commissioning (step 1). Conclusion:
-the application fits with about 200 KB of flash and a heap several
-times larger than needed; the trimmed variant is an optional refinement.
+with ~200 KB of flash free and a heap an order of magnitude larger than
+needed, the application fits with wide margins; the trimmed variant is
+an optional refinement.
 
 Nature of the gain, to keep in mind: these cuts free mostly flash (several
 tens of kilobytes out of a comfortable 512 KB) and little RAM; the RAM gain

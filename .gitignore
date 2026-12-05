@@ -36,3 +36,6 @@ StartClock-backups/
 # Autorouter files (exported from Pcbnew)
 *.dsn
 *.ses
+
+# External MicroPython source tree (v1.29.0 clone, not part of the project)
+micropython/
